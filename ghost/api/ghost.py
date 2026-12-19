@@ -213,6 +213,7 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 			f"Ghost conversion branch duration_ms={(time.monotonic() - branch_start) * 1000:.2f} "
 			f"ghost={ghost_email} real={real_email} mode={conversion_mode}"
 		)
+		moved_by_apps = run_conversion_hooks(ghost_email, real_email)
 	finally:
 		frappe.set_user(original_user)
 
@@ -268,6 +269,9 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 	if migration_stats:
 		response["migration"] = migration_stats
 
+	if moved_by_apps:
+		response["moved_by_apps"] = moved_by_apps
+
 	if new_tokens:
 		response.update({
 			"access_token": new_tokens["access_token"],
@@ -282,6 +286,24 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 		f"ghost={ghost_email} real={real_email} mode={conversion_mode}"
 	)
 	return response
+
+
+def run_conversion_hooks(ghost_email, real_email):
+	"""Let other apps move what a guest made before signing in to the account they signed in as.
+
+	An app lists `ghost_user_converted = ["dotted.path.to.function"]` in its hooks.py. Each
+	function is called as function(ghost_email, real_email) and may return a small dict of
+	what it moved. A hook that fails is logged and skipped: it must never block the sign-in.
+	"""
+	moved = {}
+	for path in frappe.get_hooks("ghost_user_converted") or []:
+		try:
+			result = frappe.get_attr(path)(ghost_email, real_email)
+			if result:
+				moved[path] = result
+		except Exception:
+			frappe.log_error(title="Ghost conversion hook failed", message=f"{path}\n{frappe.get_traceback()}")
+	return moved
 
 
 def convert_by_rename(ghost_email, real_email):

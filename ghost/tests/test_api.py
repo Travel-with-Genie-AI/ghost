@@ -275,9 +275,46 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		self.assertTrue(frappe.db.exists("User", old_email), "Old ghost should remain when cleanup is disabled")
 		print("\n[Success] Verified Control: Cleanup respects disabled setting.")
 
+	def test_conversion_hooks_run_with_both_emails_and_a_failing_one_does_not_block(self):
+		from unittest import mock
+		from ghost.api.ghost import create_ghost_session, convert_to_real_user
+
+		calls = []
+
+		def good_hook(ghost_email, real_email):
+			calls.append((ghost_email, real_email))
+			return {"rows": 2}
+
+		def broken_hook(ghost_email, real_email):
+			raise RuntimeError("boom")
+
+		real_get_attr = frappe.get_attr
+
+		def get_attr(path, *args, **kwargs):
+			# Only the two test hooks are faked; Frappe's own document events use get_attr too.
+			return {"app.good": good_hook, "app.broken": broken_hook}.get(path) or real_get_attr(path, *args, **kwargs)
+
+		ghost_email = create_ghost_session()["user"]
+		real_email = "hooked_user@example.com"
+		if frappe.db.exists("User", real_email):
+			frappe.delete_doc("User", real_email, force=True)
+
+		real_get_hooks = frappe.get_hooks
+		with mock.patch(
+			"frappe.get_hooks",
+			side_effect=lambda key=None, *a, **k: ["app.broken", "app.good"]
+			if key == "ghost_user_converted"
+			else real_get_hooks(key, *a, **k),
+		), mock.patch("frappe.get_attr", side_effect=get_attr):
+			result = convert_to_real_user(ghost_email, real_email, "Hooked", "User")
+
+		self.assertEqual(calls, [(ghost_email, real_email)])
+		self.assertEqual(result.get("moved_by_apps"), {"app.good": {"rows": 2}})
+		self.assertTrue(result.get("access_token"), "the sign-in still succeeds")
+
 	def test_convert_to_real_user(self):
 		from ghost.api.ghost import create_ghost_session, convert_to_real_user
-		
+
 		# 1. Create Ghost
 		ghost_data = create_ghost_session()
 		ghost_email = ghost_data["user"]
