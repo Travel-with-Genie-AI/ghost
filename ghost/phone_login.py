@@ -80,8 +80,18 @@ def open_to(phone):
 	if current != MODE_TEST:
 		return False
 	listed = frappe.db.get_single_value("Ghost Settings", "phone_login_test_numbers") or ""
-	digits = re.sub(r"\D", "", phone)
-	return digits in {re.sub(r"\D", "", line) for line in re.split(r"[\n,;]+", listed) if line.strip()}
+	return phone in _numbers(re.split(r"[\n,;]+", listed))
+
+
+def _numbers(lines):
+	"""The +91 numbers among `lines`, however each was typed. Lines that are not one are skipped."""
+	numbers = set()
+	for line in lines:
+		try:
+			numbers.add(normalize(line))
+		except PhoneLoginError:
+			pass
+	return numbers
 
 
 def send_code(raw_phone, *, session_user, ip, turnstile_token=None):

@@ -150,6 +150,12 @@ class TestMode(PhoneCase):
 		phone_login.send_code("+919800000099", session_user=self.ghost(), ip="10.0.0.1")
 		self.assertEqual([s["phone"] for s in SENT], ["+919800000099"])
 
+	def test_a_test_number_may_be_listed_in_any_common_shape(self):
+		frappe.db.set_single_value("Ghost Settings", "phone_login_test_numbers", "98000 00099\n+91 98000-00098\nnot a number")
+		self.assertTrue(phone_login.open_to("+919800000099"))
+		self.assertTrue(phone_login.open_to("+919800000098"))
+		self.assertFalse(phone_login.open_to(PHONE))
+
 	def test_off_means_nobody(self):
 		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Off")
 		with self.assertRaises(PhoneLoginError):
