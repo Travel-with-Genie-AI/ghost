@@ -1,9 +1,11 @@
 import frappe
+import frappe.rate_limiter
 from frappe import _
 from frappe.utils import random_string, now_datetime, add_to_date
 from ghost.ghost.doctype.otp.otp import verify as ghost_verify_otp
 
 @frappe.whitelist(allow_guest=True)
+@frappe.rate_limiter.rate_limit(limit=10, seconds=600)
 def login(otp, email=None, mobile_no=None, first_name=None, last_name=None, client_id=None):
 	"""
 	Centralized Authentication API.

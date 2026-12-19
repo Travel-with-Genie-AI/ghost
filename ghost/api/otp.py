@@ -1,4 +1,5 @@
 import frappe
+import frappe.rate_limiter
 from frappe import _
 
 from ghost.ghost.doctype.otp.otp import generate as generate_otp
@@ -7,6 +8,7 @@ from ghost.ghost.doctype.otp.otp import verify as verify_otp
 
 # API: POST /api/method/ghost.api.send_otp
 @frappe.whitelist(allow_guest=True, methods=["POST"])
+@frappe.rate_limiter.rate_limit(limit=10, seconds=3600)
 def send_otp(email=None, phone=None, purpose=None, user=None):
 	"""
 	Send OTP API endpoint
@@ -60,6 +62,7 @@ def send_otp(email=None, phone=None, purpose=None, user=None):
 
 # API: POST /api/method/ghost.api.validate_otp
 @frappe.whitelist(allow_guest=True, methods=["POST"])
+@frappe.rate_limiter.rate_limit(limit=10, seconds=600)
 def validate_otp(otp_code, email=None, phone=None, purpose=None):
 	"""
 	Verify OTP API endpoint
