@@ -144,7 +144,7 @@ def verify_and_sign_in(raw_phone, code, *, session_user, first_name=None, last_n
 	from ghost.ghost.doctype.otp.otp import check_code
 
 	if not is_ghost_user(session_user):
-		raise PhoneLoginError("not_guest", 400, _("Sign-in must start from a guest session."))
+		return _signed_in_already(raw_phone, session_user)
 	phone = normalize(raw_phone)
 	if not open_to(phone):
 		raise PhoneLoginError("off", 400, _(UNAVAILABLE))
@@ -161,6 +161,29 @@ def verify_and_sign_in(raw_phone, code, *, session_user, first_name=None, last_n
 	except frappe.ValidationError as exc:
 		raise PhoneLoginError("invalid", 400, str(exc)) from None
 	return _sign_in(session_user, phone, first_name, last_name)
+
+
+def _signed_in_already(raw_phone, session_user):
+	"""A retry of a sign-in whose answer never reached the browser. The browser still holds the
+	ghost's token, which now belongs to the account, so the retry arrives as that account. It
+	gets fresh tokens, with no code checked or used, only when the account holds this number
+	as proven. Any other caller that is not a ghost is refused."""
+	from ghost.api.ghost import _already_converted
+
+	not_guest = PhoneLoginError("not_guest", 400, _("Sign-in must start from a guest session."))
+	try:
+		phone = normalize(raw_phone)
+	except PhoneLoginError:
+		raise not_guest from None
+	account = frappe.db.get_value("User", {"name": session_user, "verified_phone": phone, "enabled": 1}, "name")
+	if not account or "System Manager" in frappe.get_roles(account):
+		raise not_guest
+	if not open_to(phone):
+		raise PhoneLoginError("off", 400, _(UNAVAILABLE))
+	result = _already_converted(account)
+	frappe.db.commit()
+	result["phone"] = phone
+	return result
 
 
 def _sign_in(ghost_email, phone, first_name, last_name):

@@ -322,7 +322,7 @@ def hooks_with(name, paths):
 	return mock.patch.object(frappe, "get_hooks", side_effect=get_hooks)
 
 
-class TestSignIn(PhoneCase):
+class SignInCase(PhoneCase):
 	def setUp(self):
 		super().setUp()
 		HOOKED.clear()
@@ -342,6 +342,8 @@ class TestSignIn(PhoneCase):
 		frappe.set_user("Administrator")
 		return ghost, out
 
+
+class TestSignIn(SignInCase):
 	def test_a_new_number_gets_a_new_account_that_holds_it_as_proven(self):
 		ghost, out = self.sign_in()
 		self.assertRegex(out["user"], r"^phone_[0-9a-f]{12}@mobile\.login$")
@@ -446,6 +448,70 @@ class TestSignIn(PhoneCase):
 		self.assertIn("leaky_hook", logged, "the log still says which hook failed")
 		for secret in ("9800000001", code):
 			self.assertNotIn(secret, logged)
+
+
+class TestLostAnswerRetry(SignInCase):
+	"""The sign-in worked but its answer never reached the browser. The browser still holds the
+	ghost's token, which now belongs to the account, so the retry arrives as that account."""
+
+	def state_of_codes(self):
+		return frappe.get_all(
+			"OTP", filters={"purpose": "Phone Login"}, fields=["name", "status", "wrong_guesses"], order_by="name"
+		)
+
+	def test_a_retry_after_success_gets_tokens_for_the_same_account(self):
+		_, out = self.sign_in()
+		frappe.set_user(out["user"])
+		again = phone_login.verify_and_sign_in("98000 00001", "000000", session_user=out["user"])
+		frappe.set_user("Administrator")
+		self.assertEqual((again["user"], again["phone"]), (out["user"], PHONE))
+		self.assertEqual(again["conversion_mode"], "already_converted")
+		self.assertTrue(again["access_token"] and again["refresh_token"])
+		self.assertNotEqual(again["access_token"], out["access_token"], "fresh tokens")
+
+	def test_the_retry_checks_and_uses_up_no_code(self):
+		_, out = self.sign_in()
+		someone = self.ghost()
+		self.ask(someone)  # a live code for the same number, in another session
+		before = self.state_of_codes()
+		frappe.set_user(out["user"])
+		phone_login.verify_and_sign_in(PHONE, "", session_user=out["user"])
+		frappe.set_user("Administrator")
+		self.assertEqual(self.state_of_codes(), before)
+
+	def test_any_other_signed_in_caller_is_still_not_a_guest(self):
+		_, mine = self.sign_in()
+		_, theirs = self.sign_in("+919800000002")
+		for user, phone in ((theirs["user"], PHONE), (mine["user"], "+919800000002"), ("Administrator", PHONE)):
+			with self.assertRaises(PhoneLoginError, msg=user) as ctx:
+				phone_login.verify_and_sign_in(phone, "000000", session_user=user)
+			self.assertEqual(ctx.exception.code, "not_guest")
+
+	def test_no_retry_for_a_disabled_account_staff_or_with_the_switch_off(self):
+		_, out = self.sign_in()
+		frappe.db.set_value("User", out["user"], "enabled", 0)
+		with self.assertRaises(PhoneLoginError):
+			phone_login.verify_and_sign_in(PHONE, "", session_user=out["user"])
+		frappe.db.set_value("User", out["user"], "enabled", 1)
+		frappe.get_doc("User", out["user"]).add_roles("System Manager")
+		with self.assertRaises(PhoneLoginError):
+			phone_login.verify_and_sign_in(PHONE, "", session_user=out["user"])
+		frappe.get_doc("User", out["user"]).remove_roles("System Manager")
+		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Off")
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.verify_and_sign_in(PHONE, "", session_user=out["user"])
+		self.assertEqual(ctx.exception.code, "off")
+
+	def test_the_endpoint_answers_the_retry_like_a_sign_in(self):
+		from ghost.api import phone as api
+
+		_, out = self.sign_in()
+		frappe.local.response = frappe._dict()
+		frappe.set_user(out["user"])
+		again = api.verify_code(phone=PHONE, code="000000")
+		frappe.set_user("Administrator")
+		self.assertIsNone(frappe.local.response.get("http_status_code"))
+		self.assertEqual((again["user"], again["conversion_mode"]), (out["user"], "already_converted"))
 
 
 class TestEndpoints(PhoneCase):

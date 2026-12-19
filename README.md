@@ -222,6 +222,12 @@ other refusal is HTTP 400, or 429 for `wait` and `limit`, never 401, 403 or 5xx:
 
 The answer to `send_code` is the same whether or not an account holds the number.
 
+**Lost answer:** if a sign-in worked but its answer never reached the browser, the browser still
+holds the ghost's token, which now belongs to the account. `verify_code` from that account with
+its own verified number answers like a sign-in, with fresh tokens and `conversion_mode:
+"already_converted"`, and checks or uses no code. Any other caller that is not a ghost gets
+`not_guest`.
+
 **Limits** (`send_code`, checked in this order; the first that fails answers):
 
 | Control | Value |
