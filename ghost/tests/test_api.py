@@ -306,7 +306,12 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 			if key == "ghost_user_converted"
 			else real_get_hooks(key, *a, **k),
 		), mock.patch("frappe.get_attr", side_effect=get_attr):
-			result = convert_to_real_user(ghost_email, real_email, "Hooked", "User")
+			# Only the ghost itself may convert its session.
+			frappe.set_user(ghost_email)
+			try:
+				result = convert_to_real_user(ghost_email, real_email, "Hooked", "User")
+			finally:
+				frappe.set_user("Administrator")
 
 		self.assertEqual(calls, [(ghost_email, real_email)])
 		self.assertEqual(result.get("moved_by_apps"), {"app.good": {"rows": 2}})
