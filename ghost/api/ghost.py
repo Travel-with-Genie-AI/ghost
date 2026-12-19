@@ -99,6 +99,7 @@ def create_ghost_session(email=None):
 	}
 
 @frappe.whitelist()
+@frappe.rate_limiter.rate_limit(limit=10, seconds=600)
 def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=None, otp_code=None):
 	"""
 	Converts a Ghost User to a Real User using one of two conversion modes:
