@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import re
 import secrets
+import uuid
 
 import frappe
 import requests
@@ -127,6 +128,79 @@ def send_code(raw_phone, *, session_user, ip, turnstile_token=None):
 		"resend_in": otp_guard.RESEND_COOLDOWN_SECONDS,
 	}
 
+
+
+def verify_and_sign_in(raw_phone, code, *, session_user, first_name=None, last_name=None):
+	from ghost.ghost.doctype.otp.otp import check_code
+
+	if not is_ghost_user(session_user):
+		raise PhoneLoginError("not_guest", 400, _("Sign-in must start from a guest session."))
+	phone = normalize(raw_phone)
+	if not open_to(phone):
+		raise PhoneLoginError("off", 400, _(UNAVAILABLE))
+	name = frappe.db.get_value(
+		"OTP",
+		{"purpose": PURPOSE, "phone": hashed("ph", phone), "user": session_user, "status": "Valid"},
+		"name",
+		order_by="creation desc",
+	)
+	if not name:
+		raise PhoneLoginError("invalid", 400, _("That code isn't right or has expired. Request a new one."))
+	try:
+		check_code(name, str(code or "").strip())
+	except frappe.ValidationError as exc:
+		raise PhoneLoginError("invalid", 400, str(exc)) from None
+	return _sign_in(session_user, phone, first_name, last_name)
+
+
+def _sign_in(ghost_email, phone, first_name, last_name):
+	from ghost.api.ghost import complete_conversion
+
+	lock = "ghost_phone_" + hashed("ph", phone)
+	# Two devices, one number, the same second: one at a time.
+	if not frappe.db.sql("select get_lock(%s, 10)", lock)[0][0]:
+		raise PhoneLoginError("wait", 429, _("Please try again in a few seconds."), 5)
+	try:
+		target = frappe.db.get_value("User", {"verified_phone": phone}, ["name", "enabled"], as_dict=True)
+		if target and not target.enabled:
+			raise PhoneLoginError("disabled", 400, _("This account is disabled. Please contact support."))
+		if target and "System Manager" in frappe.get_roles(target.name):
+			raise PhoneLoginError("staff", 400, _("Please sign in with email."))
+		real = target.name if target else f"phone_{uuid.uuid4().hex[:12]}@{PHONE_ACCOUNT_DOMAIN}"
+		result = complete_conversion(ghost_email, real, first_name=first_name, last_name=last_name)
+		_claim_number(real, phone)
+		frappe.db.commit()
+	finally:
+		frappe.db.sql("select release_lock(%s)", lock)
+	for path in frappe.get_hooks("ghost_phone_verified") or []:
+		try:
+			frappe.get_attr(path)(real, phone)
+		except Exception:
+			log("Phone sign-in: hook failed", f"{path}\n{masked(frappe.get_traceback(), phone)}")
+	frappe.db.commit()
+	result["phone"] = phone
+	return result
+
+
+def _claim_number(user, phone):
+	"""Mark `user` as the proven holder of `phone`. mobile_no is unique in the database, so any
+	other account that merely typed this number gives it up first."""
+	digits = phone.lstrip("+")
+	holders = frappe.db.sql(
+		"""select name from `tabUser` where name != %s
+		and regexp_replace(ifnull(mobile_no, ''), '[^0-9]', '') in (%s, %s, %s)""",
+		(user, digits, digits[2:], "0" + digits[2:]),
+	)
+	for (name,) in holders:
+		frappe.db.set_value("User", name, "mobile_no", None, update_modified=False)
+	frappe.db.set_value(
+		"User", user, {"verified_phone": phone, "phone_verified_at": now_datetime(), "mobile_no": phone}
+	)
+
+
+def masked(text, phone):
+	"""`text` without the number, in any of the shapes it is written in (+91…, 91…, the 10 digits)."""
+	return str(text or "").replace(phone[3:], "<phone>")
 
 def _count(since, **filters):
 	return frappe.db.count("OTP", {"purpose": PURPOSE, "creation": [">=", since], **filters})

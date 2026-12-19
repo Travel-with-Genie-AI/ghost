@@ -291,3 +291,152 @@ class TestLimits(PhoneCase):
 		self.send(ghost=theirs)
 		rows = frappe.get_all("OTP", filters={"purpose": "Phone Login", "status": "Valid"}, pluck="user")
 		self.assertEqual(sorted(rows), sorted([mine, theirs]))
+
+
+HOOKED = []
+
+
+def record_verified(user, phone):
+	HOOKED.append((user, phone))
+
+
+def leaky_hook(user, phone):
+	raise RuntimeError(f"no WhatsApp contact for {phone}")
+
+
+def hooks_with(name, paths):
+	"""frappe.get_hooks, except that `name` lists `paths`."""
+	real = frappe.get_hooks
+
+	def get_hooks(hook=None, *args, **kwargs):
+		if hook == name:
+			return list(paths)
+		return real(hook, *args, **kwargs)
+
+	return mock.patch.object(frappe, "get_hooks", side_effect=get_hooks)
+
+
+class TestSignIn(PhoneCase):
+	def setUp(self):
+		super().setUp()
+		HOOKED.clear()
+		for name in frappe.get_all("User", filters={"verified_phone": ["like", "+9198000000%"]}, pluck="name"):
+			frappe.delete_doc("User", name, force=True)
+		frappe.db.sql("update `tabUser` set mobile_no = NULL where mobile_no like '%%9800000001'")
+
+	def ask(self, ghost, phone=PHONE):
+		frappe.set_user(ghost)
+		phone_login.send_code(phone, session_user=ghost, ip="10.0.0.1")
+		return SENT[-1]["code"]
+
+	def sign_in(self, phone=PHONE):
+		ghost = self.ghost()
+		code = self.ask(ghost, phone)
+		out = phone_login.verify_and_sign_in(phone, code, session_user=ghost)
+		frappe.set_user("Administrator")
+		return ghost, out
+
+	def test_a_new_number_gets_a_new_account_that_holds_it_as_proven(self):
+		ghost, out = self.sign_in()
+		self.assertRegex(out["user"], r"^phone_[0-9a-f]{12}@mobile\.login$")
+		self.assertEqual(out["phone"], PHONE)
+		self.assertTrue(out["access_token"] and out["refresh_token"])
+		user = frappe.get_doc("User", out["user"])
+		self.assertEqual((user.verified_phone, user.mobile_no, user.enabled), (PHONE, PHONE, 1))
+		self.assertTrue(user.phone_verified_at)
+		self.assertFalse(frappe.db.exists("User", ghost), "the ghost became the account")
+		self.assertNotIn("9800000001", out["user"])
+
+	def test_the_same_number_lands_in_the_same_account_next_time(self):
+		_, first = self.sign_in()
+		ghost, second = self.sign_in()
+		self.assertEqual(second["user"], first["user"])
+		self.assertFalse(frappe.db.get_value("User", ghost, "enabled"), "the ghost is retired, not left usable")
+
+	def test_a_typed_number_opens_nothing_and_is_taken_away(self):
+		if frappe.db.exists("User", "typed_number@example.com"):
+			frappe.delete_doc("User", "typed_number@example.com", force=True)
+		typed = (
+			frappe.get_doc(
+				{
+					"doctype": "User",
+					"email": "typed_number@example.com",
+					"first_name": "T",
+					"send_welcome_email": 0,
+					"mobile_no": "+91 98000 00001",
+				}
+			)
+			.insert(ignore_permissions=True)
+			.name
+		)
+		_, out = self.sign_in()
+		self.assertNotEqual(out["user"], typed)
+		self.assertFalse(frappe.db.get_value("User", typed, "mobile_no"))
+		self.assertEqual(frappe.db.get_value("User", out["user"], "mobile_no"), PHONE)
+		frappe.delete_doc("User", typed, force=True)
+
+	def test_only_the_session_that_asked_can_use_the_code(self):
+		mine, theirs = self.ghost(), self.ghost()
+		code = self.ask(mine)
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.verify_and_sign_in(PHONE, code, session_user=theirs)
+		self.assertEqual(ctx.exception.code, "invalid")
+		phone_login.verify_and_sign_in(PHONE, code, session_user=mine)
+
+	def test_five_wrong_codes_kill_it(self):
+		ghost = self.ghost()
+		code = self.ask(ghost)
+		wrong = "000000" if code != "000000" else "111111"
+		for _ in range(5):
+			with self.assertRaises(PhoneLoginError):
+				phone_login.verify_and_sign_in(PHONE, wrong, session_user=ghost)
+		with self.assertRaises(PhoneLoginError):
+			phone_login.verify_and_sign_in(PHONE, code, session_user=ghost)
+
+	def test_switching_off_stops_a_code_already_sent(self):
+		ghost = self.ghost()
+		code = self.ask(ghost)
+		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Off")
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.verify_and_sign_in(PHONE, code, session_user=ghost)
+		self.assertEqual(ctx.exception.code, "off")
+
+	def test_a_disabled_account_and_a_system_manager_are_never_opened(self):
+		_, out = self.sign_in()
+		frappe.db.set_value("User", out["user"], "enabled", 0)
+		ghost = self.ghost()
+		code = self.ask(ghost)
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.verify_and_sign_in(PHONE, code, session_user=ghost)
+		self.assertEqual(ctx.exception.code, "disabled")
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("User", out["user"], "enabled", 1)
+		frappe.get_doc("User", out["user"]).add_roles("System Manager")
+		ghost = self.ghost()
+		frappe.db.sql("update `tabOTP` set creation = creation - interval 20 minute where purpose = 'Phone Login'")
+		code = self.ask(ghost)
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.verify_and_sign_in(PHONE, code, session_user=ghost)
+		self.assertEqual(ctx.exception.code, "staff")
+
+	def test_other_apps_hear_about_it_and_a_failing_hook_does_not_block(self):
+		with hooks_with(
+			"ghost_phone_verified",
+			["ghost.tests.test_phone_login.record_verified", "ghost.tests.test_phone_login.failing_sender"],
+		):
+			_, out = self.sign_in()
+		self.assertEqual(HOOKED, [(out["user"], PHONE)])
+
+	def test_a_failing_hook_is_logged_without_the_number_or_the_code(self):
+		ghost = self.ghost()
+		code = self.ask(ghost)
+		with hooks_with("ghost_phone_verified", ["ghost.tests.test_phone_login.leaky_hook"]):
+			with AsIfInARequest(phone=PHONE, code=code) as request:
+				phone_login.verify_and_sign_in(PHONE, code, session_user=ghost)
+		frappe.set_user("Administrator")
+		logged = request.error_logs()
+		self.assertIn("Phone sign-in: hook failed", logged)
+		self.assertIn("leaky_hook", logged, "the log still says which hook failed")
+		for secret in ("9800000001", code):
+			self.assertNotIn(secret, logged)
