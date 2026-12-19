@@ -1,4 +1,6 @@
+import threading
 import unittest
+from unittest import mock
 
 import frappe
 
@@ -6,6 +8,13 @@ from ghost import otp_guard
 from ghost.ghost.doctype.otp.otp import check_code, generate, verify
 
 EMAIL = "guard_codes@example.com"
+
+
+def _forget_counters():
+	"""The send and guess counters live in Redis, not in the OTP table: deleting rows does not
+	reset them."""
+	frappe.cache.delete_keys("ghost_otp:")
+	frappe.local.request_ip = None
 
 
 class TestCodes(unittest.TestCase):
@@ -17,6 +26,7 @@ class TestCodes(unittest.TestCase):
 		s.max_otp_attempts = 5
 		s.save()
 		frappe.db.delete("OTP", {"email": EMAIL})
+		_forget_counters()
 		self._cooldown = otp_guard.RESEND_COOLDOWN_SECONDS
 		otp_guard.RESEND_COOLDOWN_SECONDS = 0
 
@@ -92,11 +102,14 @@ class TestSendLimits(unittest.TestCase):
 		s.max_otp_attempts = 5
 		s.save()
 		frappe.db.delete("OTP", {"email": ["like", "guard_limit%"]})
+		_forget_counters()
 		self._cooldown = otp_guard.RESEND_COOLDOWN_SECONDS
 
 	def tearDown(self):
 		otp_guard.RESEND_COOLDOWN_SECONDS = self._cooldown
 		frappe.conf.pop("ghost_otp_sandbox", None)
+		frappe.set_user("Administrator")
+		_forget_counters()
 
 	def test_a_second_code_inside_30_seconds_is_refused_with_the_wait(self):
 		generate(email="guard_limit_a@example.com", purpose="Conversion", send=False)
@@ -116,11 +129,57 @@ class TestSendLimits(unittest.TestCase):
 		otp_guard.RESEND_COOLDOWN_SECONDS = 0
 		for _i in range(5):
 			generate(email="guard_limit_c@example.com", purpose="Conversion", send=False)
+		with self.assertRaises(otp_guard.TooSoon) as ctx:
+			generate(email="guard_limit_c@example.com", purpose="Conversion", send=False)
+		self.assertTrue(0 < ctx.exception.retry_in <= 15 * 60)
+		# Fifteen minutes on: the rows have aged and the asker's counter has expired.
 		frappe.db.sql(
 			"update `tabOTP` set creation = creation - interval 16 minute where email = %s",
 			"guard_limit_c@example.com",
 		)
+		frappe.cache.delete(otp_guard._key("sends", "guard_limit_c@example.com", otp_guard.asker()))
 		generate(email="guard_limit_c@example.com", purpose="Conversion", send=False)
+
+	def test_the_30_second_gap_is_per_asker(self):
+		address = "guard_limit_gap@example.com"
+		frappe.local.request_ip = "10.0.0.1"
+		generate(email=address, purpose="Conversion", send=False)
+		with self.assertRaises(otp_guard.TooSoon) as ctx:
+			generate(email=address, purpose="Conversion", send=False)
+		self.assertTrue(0 < ctx.exception.retry_in <= 30)
+		frappe.local.request_ip = "10.0.0.2"
+		generate(email=address, purpose="Conversion", send=False)
+
+	def test_one_asker_gets_five_codes_and_another_still_gets_one(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 0
+		address = "guard_limit_f@example.com"
+		frappe.local.request_ip = "10.0.0.3"
+		for _i in range(5):
+			generate(email=address, purpose="Conversion", send=False)
+		with self.assertRaises(otp_guard.TooSoon):
+			generate(email=address, purpose="Conversion", send=False)
+		frappe.local.request_ip = "10.0.0.4"
+		generate(email=address, purpose="Conversion", send=False)
+
+	def test_an_address_gets_at_most_twelve_codes_in_fifteen_minutes(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 0
+		address = "guard_limit_g@example.com"
+		for i in range(12):
+			frappe.local.request_ip = f"10.0.1.{i}"
+			generate(email=address, purpose="Conversion", send=False)
+		frappe.local.request_ip = "10.0.1.99"
+		with self.assertRaises(otp_guard.TooSoon) as ctx:
+			generate(email=address, purpose="Conversion", send=False)
+		self.assertTrue(0 < ctx.exception.retry_in <= 15 * 60)
+
+	def test_the_asker_is_the_ghost_session_else_the_ip(self):
+		from ghost.api.ghost import ghost_domain
+
+		frappe.local.request_ip = "10.0.0.9"
+		self.assertEqual(otp_guard.asker(), "ip:10.0.0.9")
+		ghost = f"ghost_guard01@{ghost_domain()}"
+		frappe.session.user = ghost
+		self.assertEqual(otp_guard.asker(), "user:" + ghost)
 
 	def test_the_row_records_who_asked_never_who_the_caller_names(self):
 		out = generate(email="guard_limit_e@example.com", purpose="Conversion", user="Administrator", send=False)
@@ -148,6 +207,7 @@ class TestEndpoints(unittest.TestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
 		frappe.local.response = frappe._dict()
+		_forget_counters()
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
@@ -194,6 +254,7 @@ class TestEndpoints(unittest.TestCase):
 class TestCleanUp(unittest.TestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
+		_forget_counters()
 		otp_guard.RESEND_COOLDOWN_SECONDS, self._cooldown = 0, otp_guard.RESEND_COOLDOWN_SECONDS
 
 	def tearDown(self):
@@ -249,3 +310,133 @@ class TestCleanUp(unittest.TestCase):
 		self.assertFalse(row.otp_code)
 		self.assertEqual(row.status, "Expired")
 		self.assertFalse(frappe.db.exists("Version", {"ref_doctype": "OTP"}))
+
+	def test_a_code_left_in_clear_by_an_old_worker_still_works_once(self):
+		"""Between migrate and restart the old code may still write a code in clear."""
+		address = "guard_scrub_late@example.com"
+		frappe.db.delete("OTP", {"email": address})
+		name = generate(email=address, purpose="Conversion", send=False)["name"]
+		frappe.db.sql("update `tabOTP` set otp_code = '246810', code_hash = NULL where name = %s", name)
+		self.assertEqual(verify("246810", email=address, purpose="Conversion"), {"valid": True})
+		row = frappe.db.get_value("OTP", name, ["otp_code", "status"], as_dict=True)
+		self.assertFalse(row.otp_code)
+		self.assertEqual(row.status, "Used")
+
+
+class TestAddressGuards(unittest.TestCase):
+	ADDRESS = "guard_lock@example.com"
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		s = frappe.get_single("Ghost Settings")
+		s.sandbox_mode = 0
+		s.otp_delivery_type = "Email"
+		s.max_otp_attempts = 5
+		s.save()
+		frappe.db.delete("OTP", {"email": ["like", "guard_lock%"]})
+		frappe.db.commit()
+		_forget_counters()
+		otp_guard.RESEND_COOLDOWN_SECONDS, self._cooldown = 0, otp_guard.RESEND_COOLDOWN_SECONDS
+
+	def tearDown(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = self._cooldown
+		_forget_counters()
+
+	def _new(self, address=None):
+		return generate(email=address or self.ADDRESS, purpose="Conversion", send=False)
+
+	@staticmethod
+	def _wrong(code):
+		return "000000" if code != "000000" else "111111"
+
+	def _guess_wrong(self, times, address=None):
+		address = address or self.ADDRESS
+		out = self._new(address)
+		for _i in range(times):
+			with self.assertRaises(frappe.ValidationError):
+				verify(self._wrong(out["otp_code"]), email=address, purpose="Conversion")
+		return out
+
+	def test_ten_wrong_guesses_across_codes_lock_the_address_and_expire_its_codes(self):
+		self._guess_wrong(5)
+		second = self._guess_wrong(4)
+		last = self._new()
+		# Another live code for the address (a second session's, say).
+		frappe.db.set_value("OTP", second["name"], "status", "Valid")
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			verify(self._wrong(last["otp_code"]), email=self.ADDRESS, purpose="Conversion")
+		self.assertIn("try again later", str(ctx.exception).lower())
+		self.assertEqual(frappe.get_all("OTP", filters={"email": self.ADDRESS, "status": "Valid"}), [])
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			verify(last["otp_code"], email=self.ADDRESS, purpose="Conversion")
+		self.assertIn("try again later", str(ctx.exception).lower())
+		with self.assertRaises(otp_guard.TooSoon):
+			self._new()
+
+	def test_the_guess_count_ignores_letter_case(self):
+		self._guess_wrong(5)
+		self._guess_wrong(5, address=self.ADDRESS.upper())
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			verify("123456", email=self.ADDRESS, purpose="Conversion")
+		self.assertIn("try again later", str(ctx.exception).lower())
+
+	def test_another_address_is_not_locked(self):
+		self._guess_wrong(5)
+		self._guess_wrong(5)
+		out = self._new("guard_lock_other@example.com")
+		self.assertTrue(verify(out["otp_code"], email="guard_lock_other@example.com", purpose="Conversion")["valid"])
+
+	def test_only_the_newest_code_is_live(self):
+		first = self._new()
+		second = self._new()
+		self.assertEqual(frappe.db.get_value("OTP", first["name"], "status"), "Expired")
+		self.assertEqual(frappe.db.get_value("OTP", second["name"], "status"), "Valid")
+
+	def test_a_failed_send_leaves_no_live_code(self):
+		with mock.patch("ghost.ghost.doctype.otp.otp.send_otp", side_effect=RuntimeError("smtp down")):
+			out = generate(email=self.ADDRESS, purpose="Conversion")
+		self.assertEqual(out["send_error"], "delivery_failed")
+		self.assertEqual(frappe.db.get_value("OTP", out["name"], "status"), "Expired")
+		with mock.patch("ghost.ghost.doctype.otp.otp.send_otp", return_value=None):
+			out = generate(email=self.ADDRESS, purpose="Conversion")
+		self.assertFalse(out["sent"])
+		self.assertEqual(frappe.db.get_value("OTP", out["name"], "status"), "Expired")
+
+	def test_a_send_waits_for_the_address_and_gives_up(self):
+		otp_guard.SEND_LOCK_WAIT_SECONDS, wait = 0.2, otp_guard.SEND_LOCK_WAIT_SECONDS
+		try:
+			with otp_guard.send_lock(self.ADDRESS):
+				with self.assertRaises(otp_guard.TooSoon):
+					self._new()
+		finally:
+			otp_guard.SEND_LOCK_WAIT_SECONDS = wait
+		self._new()
+
+	def test_parallel_sends_from_one_asker_let_exactly_one_through(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 30
+		address = "guard_lock_parallel@example.com"
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		results, start = [], threading.Barrier(6)
+
+		def send():
+			frappe.init(site, sites_path=sites_path)
+			frappe.connect()
+			frappe.set_user("Administrator")
+			try:
+				start.wait()
+				generate(email=address, purpose="Conversion", send=False)
+				results.append("sent")
+			except otp_guard.TooSoon:
+				results.append("refused")
+			except Exception as e:
+				results.append(repr(e))
+			finally:
+				frappe.destroy()
+
+		threads = [threading.Thread(target=send) for _i in range(6)]
+		for t in threads:
+			t.start()
+		for t in threads:
+			t.join(30)
+		self.assertEqual(sorted(results), ["refused"] * 5 + ["sent"])
+		self.assertEqual(frappe.db.count("OTP", {"email": address}), 1)
