@@ -33,6 +33,19 @@ _GHOST_CHILD_TABLES = [
 # How many fresh ghost addresses to try before giving up when one is already taken.
 _GHOST_EMAIL_ATTEMPTS = 5
 
+_NEVER_A_TARGET = ("administrator", "guest")
+_PHONE_ACCOUNT_DOMAIN = "@mobile.login"
+
+
+def ghost_domain():
+	return frappe.db.get_single_value("Ghost Settings", "ghost_email_domain") or "guest.local"
+
+
+def is_ghost_user(name):
+	"""True for an account this app made for a visitor who has not signed in."""
+	name = str(name or "")
+	return name.startswith("ghost_") and name.endswith("@" + ghost_domain())
+
 
 @frappe.whitelist(allow_guest=True)
 @frappe.rate_limiter.rate_limit(limit=100, seconds=3600)
@@ -98,6 +111,31 @@ def create_ghost_session(email=None):
 		"message": "Ghost session created"
 	}
 
+
+def _already_converted(real_email):
+	from ghost.api.auth import generate_oauth_tokens
+
+	try:
+		retry_tokens = generate_oauth_tokens(real_email)
+	except Exception as e:
+		frappe.log_error(f"Failed to generate tokens on idempotent retry for {real_email}: {str(e)}")
+		retry_tokens = None
+	retry_response = {
+		"message": _("User converted successfully"),
+		"user": real_email,
+		"merged": False,
+		"conversion_mode": "already_converted",
+	}
+	if retry_tokens:
+		retry_response.update({
+			"access_token": retry_tokens["access_token"],
+			"refresh_token": retry_tokens["refresh_token"],
+			"expires_in": retry_tokens["expires_in"],
+			"token_type": retry_tokens["token_type"],
+		})
+	return retry_response
+
+
 @frappe.whitelist()
 @frappe.rate_limiter.rate_limit(limit=10, seconds=600)
 def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=None, otp_code=None):
@@ -113,55 +151,37 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 	logger = frappe.logger("ghost_conversion")
 	settings = frappe.get_single("Ghost Settings")
 
-	# Prefer authenticated session user when it is a ghost user and differs
-	# from a stale client-supplied ghost_email
+	# Only the caller's own ghost session is ever converted. `ghost_email` from the request is
+	# ignored: trusting it let any signed-in user rename another user's account to an address
+	# of their own.
 	current_user = frappe.session.user
-	if current_user.startswith("ghost_") and current_user != ghost_email:
+	real_email = str(real_email or "").strip()
+	if is_ghost_user(current_user):
 		ghost_email = current_user
-
-	# Only the caller's own ghost session may be converted. A signed-in non-ghost caller may only
-	# repeat a conversion that already renamed its ghost to itself (the retry branch below).
-	if not current_user.startswith("ghost_"):
-		is_retry = current_user == real_email and not frappe.db.exists("User", ghost_email)
-		if not is_retry:
-			frappe.throw(_("Sign-in must start from a guest session."), frappe.PermissionError)
+	elif current_user == real_email and frappe.db.exists("User", real_email):
+		# The ghost was renamed by an earlier request whose answer never reached the browser.
+		# After the rename the caller's token belongs to real_email, so the retry arrives as it.
+		return _already_converted(real_email)
+	else:
+		frappe.throw(_("Sign-in must start from a guest session."), frappe.PermissionError)
 
 	if not frappe.db.exists("User", ghost_email):
-		# The ghost may have already been renamed on a previous request that timed out on the
-		# client side. After rename_doc completes, the caller's OAuth token is re-associated
-		# with real_email, so frappe.session.user will equal real_email on retry.
-		if frappe.session.user == real_email and frappe.db.exists("User", real_email):
-			try:
-				retry_tokens = generate_oauth_tokens(real_email)
-			except Exception as e:
-				frappe.log_error(f"Failed to generate tokens on idempotent retry for {real_email}: {str(e)}")
-				retry_tokens = None
-			retry_response = {
-				"message": _("User converted successfully"),
-				"user": real_email,
-				"merged": False,
-				"conversion_mode": "already_converted",
-			}
-			if retry_tokens:
-				retry_response.update({
-					"access_token": retry_tokens["access_token"],
-					"refresh_token": retry_tokens["refresh_token"],
-					"expires_in": retry_tokens["expires_in"],
-					"token_type": retry_tokens["token_type"],
-				})
-			return retry_response
 		frappe.throw(_("Ghost user {} does not exist").format(ghost_email))
+
+	lowered = real_email.lower()
+	if (
+		lowered in _NEVER_A_TARGET
+		or lowered.endswith(_PHONE_ACCOUNT_DOMAIN)
+		or lowered.endswith("@" + ghost_domain())
+		or not frappe.utils.validate_email_address(real_email)
+	):
+		frappe.throw(_("Please enter a valid email address."), frappe.ValidationError)
 
 	otp_start = time.monotonic()
 	if settings.verify_otp_on_conversion:
 		if not otp_code:
 			frappe.throw(_("OTP Code is required for conversion."))
-
-		phone = None
-		if real_email and real_email.endswith("@mobile.login"):
-			phone = real_email.split("@")[0]
-
-		verify_otp(otp_code, email=real_email if not phone else None, phone=phone, purpose="Conversion")
+		verify_otp(otp_code, email=real_email, purpose="Conversion")
 	logger.info(
 		f"Ghost conversion OTP verification duration_ms={(time.monotonic() - otp_start) * 1000:.2f} "
 		f"ghost={ghost_email} real={real_email}"
@@ -169,6 +189,8 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 
 	existence_start = time.monotonic()
 	target_exists = frappe.db.exists("User", real_email)
+	if target_exists and not frappe.db.get_value("User", real_email, "enabled"):
+		frappe.throw(_("This account is disabled. Please contact support."), frappe.ValidationError)
 	logger.info(
 		f"Ghost conversion target existence check duration_ms={(time.monotonic() - existence_start) * 1000:.2f} "
 		f"ghost={ghost_email} real={real_email} target_exists={bool(target_exists)}"

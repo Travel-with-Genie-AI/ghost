@@ -70,7 +70,7 @@ class TestGhostAuth(unittest.TestCase):
 		ghost_email = ghost_data["user"]
 		
 		# Simulate Ghost Session
-		frappe.session.user = ghost_email
+		frappe.set_user(ghost_email)
 		
 		# 2. Target Real Email
 		real_email = "converted_auth@example.com"
@@ -83,6 +83,7 @@ class TestGhostAuth(unittest.TestCase):
 		otp_code = frappe.db.get_value("OTP", {"email": real_email}, "otp_code")
 
 		response = login(otp=otp_code, email=real_email)
+		frappe.set_user("Administrator")
 		
 		# 4. Verify
 		self.assertEqual(response["status"], "success")
