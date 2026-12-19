@@ -1,6 +1,164 @@
 import frappe
 import unittest
+import uuid
+from unittest import mock
 from ghost.api.ghost import create_ghost_session
+
+
+def _ensure_ghost_oauth_client(settings):
+	if settings.client_id and frappe.db.exists("OAuth Client", settings.client_id):
+		return
+	client = frappe.get_doc({
+		"doctype": "OAuth Client",
+		"app_name": "Ghost Test Client",
+		"scopes": "all",
+		"redirect_uris": "http://localhost",
+		"default_redirect_uri": "http://localhost",
+		"grant_type": "Authorization Code",
+		"response_type": "Code",
+	}).insert(ignore_permissions=True)
+	settings.client_id = client.name
+
+
+class TestCreateGhostSessionIgnoresEmail(unittest.TestCase):
+	"""create_ghost_session only ever creates, and issues tokens for, a brand new ghost user."""
+
+	STAFF_EMAIL = "ghost_session_staff@example.com"
+
+	def setUp(self):
+		if not frappe.db.exists("Role", "Ghost"):
+			frappe.get_doc({"doctype": "Role", "role_name": "Ghost"}).insert(ignore_permissions=True)
+
+		settings = frappe.get_single("Ghost Settings")
+		settings.enable_ghost_feature = 1
+		settings.ghost_role = "Ghost"
+		settings.ghost_email_domain = settings.ghost_email_domain or "guest.local"
+		_ensure_ghost_oauth_client(settings)
+		settings.save()
+		self.domain = settings.ghost_email_domain
+
+		if not frappe.db.exists("User", self.STAFF_EMAIL):
+			frappe.get_doc({
+				"doctype": "User",
+				"email": self.STAFF_EMAIL,
+				"first_name": "Staff",
+				"send_welcome_email": 0,
+				"roles": [{"role": "System Manager"}],
+			}).insert(ignore_permissions=True)
+
+	def _roles(self, user):
+		return sorted(frappe.get_all("Has Role", filters={"parent": user, "parenttype": "User"}, pluck="role"))
+
+	def _active_tokens(self, user):
+		return frappe.db.count("OAuth Bearer Token", {"user": user, "status": "Active"})
+
+	def _token_owner(self, access_token):
+		return frappe.db.get_value("OAuth Bearer Token", {"access_token": access_token}, "user")
+
+	def _existing_ghost(self, short_id):
+		name = f"ghost_{short_id}@{self.domain}"
+		if not frappe.db.exists("User", name):
+			frappe.get_doc({
+				"doctype": "User",
+				"email": name,
+				"first_name": "Ghost",
+				"send_welcome_email": 0,
+				"roles": [{"role": "Ghost"}],
+			}).insert(ignore_permissions=True)
+		return name
+
+	def test_existing_user_email_returns_a_fresh_ghost_and_its_own_tokens(self):
+		staff_tokens_before = self._active_tokens(self.STAFF_EMAIL)
+
+		result = create_ghost_session(email=self.STAFF_EMAIL)
+
+		ghost = result["user"]
+		self.assertNotEqual(ghost, self.STAFF_EMAIL)
+		self.assertTrue(ghost.startswith("ghost_") and ghost.endswith("@" + self.domain), ghost)
+		self.assertEqual(self._token_owner(result["access_token"]), ghost)
+		self.assertEqual(self._active_tokens(self.STAFF_EMAIL), staff_tokens_before)
+		self.assertEqual(self._roles(ghost), ["Ghost"])
+
+	def test_existing_user_roles_are_unchanged(self):
+		roles_before = self._roles(self.STAFF_EMAIL)
+		self.assertIn("System Manager", roles_before)
+		self.assertNotIn("Ghost", roles_before)
+
+		create_ghost_session(email=self.STAFF_EMAIL)
+
+		self.assertEqual(self._roles(self.STAFF_EMAIL), roles_before)
+
+	def test_unused_email_is_ignored_too(self):
+		unused = "ghost_session_unused@example.com"
+		if frappe.db.exists("User", unused):
+			frappe.delete_doc("User", unused, force=True, ignore_permissions=True)
+
+		result = create_ghost_session(email=unused)
+
+		self.assertNotEqual(result["user"], unused)
+		self.assertFalse(frappe.db.exists("User", unused))
+
+	def test_normal_call_creates_a_ghost_with_tokens(self):
+		result = create_ghost_session()
+
+		ghost = result["user"]
+		self.assertTrue(ghost.startswith("ghost_") and ghost.endswith("@" + self.domain), ghost)
+		self.assertTrue(result["access_token"])
+		self.assertTrue(result["refresh_token"])
+		self.assertEqual(result["token_type"], "Bearer")
+		self.assertEqual(self._token_owner(result["access_token"]), ghost)
+		self.assertEqual(self._roles(ghost), ["Ghost"])
+
+	def test_generated_address_already_taken_creates_another_ghost(self):
+		taken = self._existing_ghost("c0111de0")
+		taken_roles = self._roles(taken)
+		taken_tokens = self._active_tokens(taken)
+		fresh = uuid.uuid4()
+
+		with mock.patch(
+			"ghost.api.ghost.uuid.uuid4",
+			side_effect=[uuid.UUID("c0111de0-0000-4000-8000-000000000000"), fresh],
+		):
+			result = create_ghost_session()
+
+		self.assertEqual(result["user"], f"ghost_{str(fresh)[:8]}@{self.domain}")
+		self.assertEqual(self._token_owner(result["access_token"]), result["user"])
+		self.assertEqual(self._active_tokens(taken), taken_tokens)
+		self.assertEqual(self._roles(taken), taken_roles)
+
+	def test_insert_race_never_falls_back_to_the_existing_user(self):
+		# The name is free at the existence check but taken by the time of the insert.
+		taken = self._existing_ghost("dace0000")
+		taken_tokens = self._active_tokens(taken)
+		fresh = uuid.uuid4()
+		real_exists = frappe.db.exists
+
+		def exists(doctype, *args, **kwargs):
+			if doctype == "User" and args and args[0] == taken:
+				return None
+			return real_exists(doctype, *args, **kwargs)
+
+		with mock.patch.object(frappe.db, "exists", side_effect=exists), mock.patch(
+			"ghost.api.ghost.uuid.uuid4",
+			side_effect=[uuid.UUID("dace0000-0000-4000-8000-000000000000"), fresh],
+		):
+			result = create_ghost_session()
+
+		self.assertEqual(result["user"], f"ghost_{str(fresh)[:8]}@{self.domain}")
+		self.assertEqual(self._active_tokens(taken), taken_tokens)
+
+	def test_gives_up_when_every_generated_address_is_taken(self):
+		taken = self._existing_ghost("fade0000")
+		taken_tokens = self._active_tokens(taken)
+
+		with mock.patch(
+			"ghost.api.ghost.uuid.uuid4",
+			return_value=uuid.UUID("fade0000-0000-4000-8000-000000000000"),
+		), self.assertRaises(frappe.ValidationError):
+			create_ghost_session()
+
+		self.assertEqual(self._active_tokens(taken), taken_tokens)
+
 
 class TestFrappeIdentityAPI(unittest.TestCase):
 	def setUp(self):

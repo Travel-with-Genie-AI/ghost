@@ -30,11 +30,19 @@ _GHOST_CHILD_TABLES = [
 	"User Social Login",
 ]
 
+# How many fresh ghost addresses to try before giving up when one is already taken.
+_GHOST_EMAIL_ATTEMPTS = 5
+
+
 @frappe.whitelist(allow_guest=True)
 @frappe.rate_limiter.rate_limit(limit=100, seconds=3600)
 def create_ghost_session(email=None):
 	"""
-	Creates a Ghost User and returns their API Key/Secret + Session details.
+	Creates a new Ghost User and returns OAuth tokens for it.
+
+	`email` is accepted only so callers that still send it don't break, and is ignored.
+	The ghost's address is always generated here, and an existing user is never loaded,
+	given a role, or issued tokens by this endpoint.
 	"""
 	settings = frappe.get_single('Ghost Settings')
 	if not settings.enable_ghost_feature:
@@ -43,36 +51,34 @@ def create_ghost_session(email=None):
 	ghost_role = settings.ghost_role or "Guest"
 	domain = settings.ghost_email_domain or "guest.local"
 
-	# Generate Email
-	if not email:
-		unique_id = str(uuid.uuid4())[:8]
-		email = f"ghost_{unique_id}@{domain}"
-	else:
-		# If email provided, ensure it's not taken, or return existing ghost?
-		# For safety, we enforce generated emails for now unless specified.
-		pass
+	if email:
+		frappe.logger("ghost").warning("create_ghost_session: caller-supplied email ignored")
 
-	if frappe.db.exists("User", email):
-		# Re-use? Or error? For now, assume new session needed.
-		pass
+	user = None
+	for _attempt in range(_GHOST_EMAIL_ATTEMPTS):
+		candidate = f"ghost_{str(uuid.uuid4())[:8]}@{domain}"
+		if frappe.db.exists("User", candidate):
+			continue
 
-	# Create User
-	user = frappe.new_doc("User")
-	user.email = email
-	user.first_name = "Ghost"
-	user.last_name = "User"
-	user.send_welcome_email = 0
-	user.roles = []
-	
-	try:
-		user.save(ignore_permissions=True)
-	except frappe.DuplicateEntryError:
-		user = frappe.get_doc("User", email)
+		new_user = frappe.new_doc("User")
+		new_user.email = candidate
+		new_user.first_name = "Ghost"
+		new_user.last_name = "User"
+		new_user.send_welcome_email = 0
+		new_user.roles = []
+		new_user.append("roles", {"role": ghost_role})
+		try:
+			new_user.insert(ignore_permissions=True)
+		except frappe.DuplicateEntryError:
+			# Taken between the check and the insert: never fall back to the existing user.
+			continue
+		user = new_user
+		break
 
-	# Assign Role
-	if ghost_role not in [r.role for r in user.roles]:
-		user.add_roles(ghost_role)
-		user.save(ignore_permissions=True)
+	if not user:
+		frappe.throw(_("Could not create a guest session. Please try again."))
+
+	email = user.name
 
 	# Generate OAuth Bearer Tokens instead of API keys
 	from ghost.api.auth import generate_oauth_tokens
