@@ -21,7 +21,8 @@
         "email",
         "column_break_2",
         "user",
-        "phone"
+        "phone",
+        "ip_hash"
     ],
     "fields": [
         {
@@ -75,7 +76,7 @@
             "in_list_view": 1,
             "in_standard_filter": 1,
             "label": "Purpose",
-            "options": "Sign Up\nReset Password\nLogin\nConversion",
+            "options": "Sign Up\nReset Password\nLogin\nConversion\nPhone Login",
             "reqd": 1
         },
         {
@@ -129,11 +130,18 @@
         {
             "fieldname": "section_break_wcri",
             "fieldtype": "Section Break"
+        },
+        {
+            "fieldname": "ip_hash",
+            "fieldtype": "Data",
+            "hidden": 1,
+            "label": "IP (hash)",
+            "read_only": 1
         }
     ],
     "index_web_pages_for_search": 1,
     "links": [],
-    "modified": "2026-12-19 18:00:00.000000",
+    "modified": "2026-12-19 20:00:00.000000",
     "modified_by": "Administrator",
     "module": "Ghost",
     "name": "OTP",

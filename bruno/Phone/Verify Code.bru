@@ -1,0 +1,43 @@
+meta {
+  name: Verify Code
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/method/ghost.api.phone.verify_code
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "phone": "+91 98000 00001",
+    "code": "123456",
+    "first_name": "Test",
+    "last_name": "Guest"
+  }
+}
+
+headers {
+  Authorization: Bearer {{accessToken}}
+}
+
+vars:pre-request {
+  baseUrl: http://localhost:8000
+  accessToken: PASTE_THE_SAME_GHOST_ACCESS_TOKEN
+}
+
+docs {
+  ### Verify a phone code and sign in
+
+  Same ghost session that asked for the code. Signs in to the account whose
+  `verified_phone` is the number, or turns the ghost into a new
+  `phone_<12 hex>@mobile.login` account.
+
+  **Response:**
+    {"message": {"user", "phone", "access_token", "refresh_token",
+                 "expires_in", "token_type", "conversion_mode", "message"}}
+
+  **Refusal:** HTTP 400 with `error_code` (`invalid`, `off`, `disabled`, ...).
+}

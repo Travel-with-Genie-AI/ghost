@@ -1,0 +1,22 @@
+meta {
+  name: Options
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/method/ghost.api.phone.options
+  body: none
+  auth: none
+}
+
+vars:pre-request {
+  baseUrl: http://localhost:8000
+}
+
+docs {
+  ### Phone sign-in options
+
+  No session needed. `{"message": {"whatsapp": true}}` only when Ghost Settings
+  `phone_login_mode` is `On`; `false` for `Off` and `Test numbers`.
+}

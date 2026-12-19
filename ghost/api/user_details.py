@@ -21,6 +21,16 @@ def _current_real_user_or_throw():
 	return user
 
 
+def _as_indian_mobile(mobile_no):
+	"""The +91XXXXXXXXXX form of a typed Indian mobile number, or None for anything else."""
+	from ghost.phone_login import PhoneLoginError, normalize
+
+	try:
+		return normalize(mobile_no)
+	except PhoneLoginError:
+		return None
+
+
 @frappe.whitelist()
 def update_mobile_number(mobile_no=None):
 	"""
@@ -41,6 +51,23 @@ def update_mobile_number(mobile_no=None):
 	mobile_no = str(mobile_no or "").strip()
 	if not mobile_no:
 		frappe.throw(_("mobile_no is required"), frappe.ValidationError)
+
+	# A number proven on WhatsApp (User.verified_phone) is the account's key for phone sign-in:
+	# it cannot be changed here, and nobody else can type it into their profile.
+	typed = _as_indian_mobile(mobile_no)
+	own_verified = frappe.db.get_value("User", user, "verified_phone")
+	if own_verified:
+		if typed != own_verified:
+			frappe.throw(
+				_("This account's number was confirmed on WhatsApp and cannot be changed here."),
+				frappe.ValidationError,
+			)
+		mobile_no = own_verified
+	elif typed and frappe.db.exists("User", {"verified_phone": typed, "name": ["!=", user]}):
+		frappe.throw(
+			_("This mobile number is already associated with another account."),
+			frappe.ValidationError,
+		)
 
 	existing_owner = frappe.db.get_value("User", {"mobile_no": mobile_no}, "name")
 	if existing_owner and existing_owner != user:
@@ -63,15 +90,17 @@ def get_user_details():
 	used to look up someone else's details.
 
 	Response:
-	  {"success": true, "name", "email", "mobile_no", "first_name",
-	   "last_name", "full_name", "user_image"}
+	  {"success": true, "name", "email", "mobile_no", "verified_phone",
+	   "first_name", "last_name", "full_name", "user_image"}
+
+	`verified_phone` is the number proven with a WhatsApp code (+91XXXXXXXXXX), or null.
 	"""
 	user = _current_real_user_or_throw()
 
 	doc = frappe.db.get_value(
 		"User",
 		user,
-		["name", "email", "mobile_no", "first_name", "last_name", "full_name", "user_image"],
+		["name", "email", "mobile_no", "verified_phone", "first_name", "last_name", "full_name", "user_image"],
 		as_dict=True,
 	)
 

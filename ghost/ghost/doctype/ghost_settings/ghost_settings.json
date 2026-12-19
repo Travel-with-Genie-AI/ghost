@@ -28,6 +28,9 @@
         "email_account",
         "email_template",
         "sms_sender",
+        "section_phone_login",
+        "phone_login_mode",
+        "phone_login_test_numbers",
         "oauth_token_settings_tab",
         "section_break_oauth",
         "access_token_expiry_seconds",
@@ -231,12 +234,32 @@
             "options": "Email Template"
         },
         {
-            "depends_on": "eval:doc.otp_delivery_type==='SMS' || doc.otp_delivery_type==='Both'",
-            "description": "Full path to SMS sender function (e.g., 'custom_app.utils.send_sms').",
+            "depends_on": "eval:doc.otp_delivery_type==='SMS' || doc.otp_delivery_type==='Both' || (doc.phone_login_mode && doc.phone_login_mode!=='Off')",
+            "description": "Full path to SMS sender function (e.g., 'custom_app.utils.send_sms'). Phone (WhatsApp) sign-in sends its codes through it too.",
             "fieldname": "sms_sender",
             "fieldtype": "Data",
             "label": "SMS Sender Function",
             "mandatory_depends_on": "eval:doc.otp_delivery_type==='SMS' || doc.otp_delivery_type==='Both'"
+        },
+        {
+            "fieldname": "section_phone_login",
+            "fieldtype": "Section Break",
+            "label": "Phone (WhatsApp) sign-in"
+        },
+        {
+            "default": "Off",
+            "description": "Off: nobody. Test numbers: only the numbers below. On: everyone. Codes are sent by the function in SMS Sender Function.",
+            "fieldname": "phone_login_mode",
+            "fieldtype": "Select",
+            "label": "Phone Sign-in",
+            "options": "Off\nTest numbers\nOn"
+        },
+        {
+            "depends_on": "eval: doc.phone_login_mode == 'Test numbers'",
+            "description": "One per line, as +91XXXXXXXXXX.",
+            "fieldname": "phone_login_test_numbers",
+            "fieldtype": "Small Text",
+            "label": "Test Numbers"
         },
         {
             "fieldname": "oauth_token_settings_tab",
@@ -246,7 +269,7 @@
     ],
     "issingle": 1,
     "links": [],
-    "modified": "2026-12-19 18:00:00.000000",
+    "modified": "2026-12-19 20:00:00.000000",
     "modified_by": "Administrator",
     "module": "Ghost",
     "name": "Ghost Settings",

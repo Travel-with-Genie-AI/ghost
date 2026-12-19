@@ -41,6 +41,10 @@ class OTP(Document):
 			filters["email"] = self.email
 		if self.phone:
 			filters["phone"] = self.phone
+		if self.purpose == "Phone Login" and self.user:
+			# A phone code belongs to the session that asked for it. Someone else asking for
+			# a code for the same number must not cancel this one.
+			filters["user"] = self.user
 
 		otps = frappe.get_all("OTP", filters=filters)
 

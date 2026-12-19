@@ -1,8 +1,11 @@
 import frappe
 
 def after_install():
+	from ghost.setup import ensure_user_fields
+
 	create_ghost_role()
 	setup_default_settings()
+	ensure_user_fields()
 
 def create_ghost_role():
 	if not frappe.db.exists("Role", "Ghost"):

@@ -179,6 +179,99 @@ We've included a **Bruno collection** with ready-to-run API tests:
 - `convert_to_real_user` converts only the caller's own ghost session, and only to a real email address of an enabled account.
 - The sandbox code works only when site config has `ghost_otp_sandbox: 1` as well as the Ghost Settings switch.
 
+### Phone sign-in (WhatsApp code)
+
+A guest can sign in with a code sent to an Indian mobile number. It ships switched off.
+
+**Switch:** Ghost Settings `Phone Sign-in` (`phone_login_mode`):
+
+| Value | Who gets a code |
+|---|---|
+| `Off` (default) | Nobody. A code already sent is refused too. |
+| `Test numbers` | Only the numbers in `Test Numbers` (one per line, `+91XXXXXXXXXX`). |
+| `On` | Everyone with a `+91` mobile number. |
+
+**Endpoints:**
+
+| Endpoint | Caller | Answer |
+|---|---|---|
+| `GET /api/method/ghost.api.phone.options` | anyone | `{"message": {"whatsapp": true}}` only when the mode is `On`, else `false` |
+| `POST /api/method/ghost.api.phone.send_code` `{phone, turnstile_token?}` | the ghost's bearer token | `{"message": {"sent": true, "expires_in": 600, "resend_in": 30}}` |
+| `POST /api/method/ghost.api.phone.verify_code` `{phone, code, first_name?, last_name?}` | the same ghost | `{"message": {"user", "phone", "access_token", "refresh_token", "expires_in", "token_type", "conversion_mode", "message"}}` |
+
+`phone` may be typed as `+91 98000 00001`, `09800000001`, `9800000001` and so on; answers use
+`+91XXXXXXXXXX`. A caller with no session gets Frappe's 403 before the endpoint runs; every
+other refusal is HTTP 400, or 429 for `wait` and `limit`, never 401, 403 or 5xx:
+
+```json
+{"message": "Please wait 21 seconds before asking for another code.", "error_code": "wait", "retry_in": 21}
+```
+
+| `error_code` | When |
+|---|---|
+| `not_guest` | The caller is not a ghost session (a signed-in user, or Guest). |
+| `country` | Not an Indian mobile number (`+91`, 10 digits starting 6-9). |
+| `off` | The mode does not allow this number. |
+| `robot` | Turnstile is configured and the token is missing or wrong. |
+| `wait` | Less than 30 s since the last code to this number or this session (429, `retry_in`). |
+| `limit` | A limit below was reached (429, `retry_in`). |
+| `invalid` | Wrong, expired, used or another session's code. The fifth wrong guess kills it. |
+| `disabled` | The account that holds the number is disabled. |
+| `staff` | The account that holds the number has System Manager. |
+| `send_failed` | The sender failed, none is configured, or anything unexpected went wrong. |
+
+The answer to `send_code` is the same whether or not an account holds the number.
+
+**Lost answer:** if a sign-in worked but its answer never reached the browser, the browser still
+holds the ghost's token, which now belongs to the account. `verify_code` from that account with
+its own verified number answers like a sign-in, with fresh tokens and `conversion_mode:
+"already_converted"`, and checks or uses no code. Any other caller that is not a ghost gets
+`not_guest`.
+
+**Limits** (`send_code`, checked in this order; the first that fails answers):
+
+| Control | Value |
+|---|---|
+| Country | `+91`, 10 digits starting 6-9 |
+| Mode | `phone_login_mode` |
+| Turnstile | only when site config has `turnstile_secret_key`; fails closed |
+| Wait | 30 s between codes, per number and per session |
+| Per session | 5 codes an hour, 3 different numbers a day |
+| Per IP | 10 codes an hour, 30 a day |
+| Per number | 4 in 15 minutes; after 12 codes in 24 hours with no sign-in, 1 in 15 minutes (slow mode, with an alert) |
+
+On top of these, Frappe's per-IP limits: `send_code` 30 calls an hour, `verify_code` 60 an hour.
+
+**Which account a number opens:** the enabled user whose `verified_phone` is that number. If
+there is none, the ghost becomes a new account `phone_<12 hex>@mobile.login` (the number is not
+in the name). `verified_phone` and `phone_verified_at` are custom fields on User that only this
+app writes, when a code is verified. `mobile_no` is never used to find an account: anyone can
+type a number into it. On a verified sign-in the account gets `mobile_no` = the number, and any
+other account that had typed the number loses it. `update_mobile_number` refuses a number
+another account has verified, and refuses to change a verified account's number.
+
+**The code** is 6 digits, lives 10 minutes, and belongs to the ghost session that asked for it:
+another session asking for the same number neither cancels it nor uses up its guesses. The OTP
+row holds keyed hashes of the code, the number and the IP, never any of them in clear. No code,
+number or token is written to a log.
+
+**Sender:** Ghost Settings `SMS Sender Function` (`sms_sender`) is called as
+`fn(otp_code="123456", phone="+91XXXXXXXXXX", otp_name="<OTP row>")`. It must be in an installed
+app. Any exception means "not sent": the code is dropped and the guest gets `send_failed`.
+
+**Hooks** other apps can list in their `hooks.py`:
+
+- `ghost_user_converted = ["app.module.fn"]`: `fn(ghost_email, real_email)` when a ghost signs
+  in, by email or phone, to move what the guest made before signing in.
+- `ghost_phone_verified = ["app.module.fn"]`: `fn(user, phone)` after a phone sign-in.
+- `ghost_phone_alert = ["app.module.fn"]`: `fn(kind, detail)` for a team alert, at most once an
+  hour per kind (today: `number in slow mode`; `detail` holds a hash prefix, never the number).
+
+A hook that fails is logged and skipped; it never blocks the sign-in.
+
+**Site config:** `turnstile_secret_key` (optional) turns the Cloudflare Turnstile check on for
+`send_code`. Leave it unset until the website sends `turnstile_token`.
+
 ---
 
 ## 📚 Full Documentation
