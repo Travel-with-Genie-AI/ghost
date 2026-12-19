@@ -3,10 +3,12 @@ from unittest import mock
 
 import frappe
 
-from ghost import otp_guard
+from ghost import otp_guard, phone_login
 from ghost.api.ghost import create_ghost_session
+from ghost.phone_login import PhoneLoginError
 
 SENT = []
+PHONE = "+919800000001"
 
 
 def fake_sender(otp_code, phone, otp_name=None, **kwargs):
@@ -17,6 +19,50 @@ def fake_sender(otp_code, phone, otp_name=None, **kwargs):
 
 def failing_sender(otp_code, phone, otp_name=None, **kwargs):
 	raise RuntimeError("not sent")
+
+
+def age_rows(minutes, **filters):
+	where = " and ".join(f"`{k}` = %s" for k in filters)
+	frappe.db.sql(
+		f"update `tabOTP` set creation = creation - interval {int(minutes)} minute where purpose = 'Phone Login' and {where}",
+		tuple(filters.values()),
+	)
+
+
+class FakeRequest:
+	"""Enough of a request for Frappe to copy its form into an Error Log, as it does live."""
+
+	method = "POST"
+	path = "/api/method/ghost.api.phone.send_code"
+	referrer = None
+
+
+class AsIfInARequest:
+	"""Frappe stores the request's form (the number, the code) with every Error Log written
+	during a request. Tests have no request, so these put one in place."""
+
+	def __init__(self, **form):
+		self.form = form
+
+	def __enter__(self):
+		self.saved = (getattr(frappe.local, "request", None), getattr(frappe.local, "form_dict", None))
+		frappe.local.request = FakeRequest()
+		frappe.local.form_dict = frappe._dict(self.form)
+		self.since = frappe.utils.now_datetime()
+		return self
+
+	def __exit__(self, *exc):
+		frappe.local.request, frappe.local.form_dict = self.saved
+		return False
+
+	def error_logs(self):
+		return frappe.as_json(
+			frappe.get_all(
+				"Error Log",
+				filters={"creation": [">=", self.since]},
+				fields=["method", "error", "metadata"],
+			)
+		)
 
 
 class PhoneCase(unittest.TestCase):
@@ -80,3 +126,168 @@ class TestSetup(PhoneCase):
 		meta = frappe.get_meta("OTP")
 		self.assertIn("Phone Login", meta.get_field("purpose").options.split("\n"))
 		self.assertTrue(meta.get_field("ip_hash"))
+
+
+class TestNumbers(PhoneCase):
+	def test_indian_mobiles_in_any_common_shape_become_e164(self):
+		for raw in ("+919800000001", "+91 98000 00001", "919800000001", "09800000001", "9800000001", "+91-98000-00001"):
+			self.assertEqual(phone_login.normalize(raw), PHONE, raw)
+
+	def test_anything_else_is_refused(self):
+		for raw in ("+14155550100", "+915800000001", "98000", "", None, "+91980000000199", "abc"):
+			with self.assertRaises(PhoneLoginError) as ctx:
+				phone_login.normalize(raw)
+			self.assertEqual(ctx.exception.code, "country")
+
+
+class TestMode(PhoneCase):
+	MODE = "Test numbers"
+
+	def test_only_listed_numbers_get_a_code_in_test_mode(self):
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.1")
+		self.assertEqual(ctx.exception.code, "off")
+		phone_login.send_code("+919800000099", session_user=self.ghost(), ip="10.0.0.1")
+		self.assertEqual([s["phone"] for s in SENT], ["+919800000099"])
+
+	def test_off_means_nobody(self):
+		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Off")
+		with self.assertRaises(PhoneLoginError):
+			phone_login.send_code("+919800000099", session_user=self.ghost(), ip="10.0.0.1")
+		self.assertEqual(SENT, [])
+
+
+class TestSend(PhoneCase):
+	def test_a_code_goes_to_the_sender_and_the_row_holds_only_hashes(self):
+		ghost = self.ghost()
+		out = phone_login.send_code("98000 00001", session_user=ghost, ip="10.0.0.1")
+		self.assertEqual(out, {"sent": True, "expires_in": 600, "resend_in": 0})
+		self.assertEqual(len(SENT), 1)
+		self.assertEqual(SENT[0]["phone"], PHONE)
+		self.assertRegex(SENT[0]["code"], r"^\d{6}$")
+		row = frappe.get_doc("OTP", SENT[0]["otp"])
+		self.assertEqual((row.purpose, row.user, row.status), ("Phone Login", ghost, "Valid"))
+		self.assertEqual(row.phone, phone_login.hashed("ph", PHONE))
+		self.assertEqual(row.ip_hash, phone_login.hashed("ip", "10.0.0.1"))
+		stored = frappe.as_json(row.as_dict())
+		self.assertNotIn("9800000001", stored)
+		self.assertNotIn(SENT[0]["code"], stored)
+		self.assertNotIn("10.0.0.1", stored)
+
+	def test_only_a_ghost_session_may_ask(self):
+		for user in ("Guest", "Administrator"):
+			with self.assertRaises(PhoneLoginError) as ctx:
+				phone_login.send_code(PHONE, session_user=user, ip="10.0.0.1")
+			self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("not_guest", 400))
+
+	def test_a_sender_that_fails_gives_one_plain_error_and_kills_the_row(self):
+		frappe.db.set_single_value("Ghost Settings", "sms_sender", "ghost.tests.test_phone_login.failing_sender")
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.1")
+		self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("send_failed", 400))
+		self.assertEqual(frappe.db.count("OTP", {"purpose": "Phone Login", "status": "Valid"}), 0)
+
+	def test_the_error_log_never_holds_the_number_or_the_code(self):
+		frappe.db.set_single_value("Ghost Settings", "sms_sender", "ghost.tests.test_phone_login.failing_sender")
+		ghost = self.ghost()
+		with AsIfInARequest(phone="98000 00001", code="246813", turnstile_token="tok") as request:
+			with self.assertRaises(PhoneLoginError):
+				phone_login.send_code("98000 00001", session_user=ghost, ip="10.0.0.1")
+		logged = request.error_logs()
+		self.assertIn("Phone sign-in: code not sent", logged)
+		for secret in ("9800000001", "98000 00001", "246813"):
+			self.assertNotIn(secret, logged)
+
+	def test_no_sender_configured_is_the_same_error(self):
+		frappe.db.set_single_value("Ghost Settings", "sms_sender", "")
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.1")
+		self.assertEqual(ctx.exception.code, "send_failed")
+
+	def test_turnstile_is_checked_only_when_a_secret_is_configured(self):
+		phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.1")  # no secret: no check
+		frappe.conf["turnstile_secret_key"] = "test-secret"
+		with self.assertRaises(PhoneLoginError) as ctx:
+			phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.2")
+		self.assertEqual(ctx.exception.code, "robot")
+		answer = mock.Mock()
+		answer.json.return_value = {"success": True}
+		with mock.patch.object(phone_login.requests, "post", return_value=answer) as post:
+			phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.3", turnstile_token="tok")
+		self.assertEqual(post.call_args.kwargs["data"]["response"], "tok")
+		with mock.patch.object(phone_login.requests, "post", side_effect=RuntimeError("down")):
+			with self.assertRaises(PhoneLoginError):
+				phone_login.send_code(PHONE, session_user=self.ghost(), ip="10.0.0.4", turnstile_token="tok")
+
+
+class TestLimits(PhoneCase):
+	def send(self, phone=PHONE, ghost=None, ip=None):
+		self.n = getattr(self, "n", 0) + 1
+		return phone_login.send_code(
+			phone, session_user=ghost or self.ghost(), ip=ip or f"10.1.{self.n // 200}.{self.n % 200}"
+		)
+
+	def test_thirty_seconds_between_sends_to_one_number(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 30
+		self.send()
+		with self.assertRaises(PhoneLoginError) as ctx:
+			self.send()
+		self.assertEqual(ctx.exception.code, "wait")
+		self.assertTrue(0 < ctx.exception.retry_in <= 30)
+
+	def test_four_codes_to_one_number_in_fifteen_minutes(self):
+		for _ in range(4):
+			self.send()
+		with self.assertRaises(PhoneLoginError) as ctx:
+			self.send()
+		self.assertEqual((ctx.exception.code, ctx.exception.http_status), ("limit", 429))
+		self.assertTrue(0 < ctx.exception.retry_in <= 15 * 60)
+		age_rows(16, phone=phone_login.hashed("ph", PHONE))
+		self.send()
+
+	def test_slow_mode_after_twelve_unanswered_codes_in_a_day(self):
+		alerts = []
+		with mock.patch.object(phone_login, "_alert", side_effect=lambda kind, detail="": alerts.append(kind)):
+			for _ in range(12):
+				self.send()
+				age_rows(16, phone=phone_login.hashed("ph", PHONE))
+			self.send()  # the one slow-mode send this window allows
+			with self.assertRaises(PhoneLoginError):
+				self.send()
+		self.assertIn("number in slow mode", alerts)
+
+	def test_a_successful_sign_in_ends_slow_mode(self):
+		for _ in range(12):
+			self.send()
+			age_rows(16, phone=phone_login.hashed("ph", PHONE))
+		last = frappe.get_all("OTP", filters={"purpose": "Phone Login"}, order_by="creation desc", limit=1)[0].name
+		frappe.db.set_value("OTP", last, "status", "Used")
+		for _ in range(4):
+			self.send()
+
+	def test_five_sends_an_hour_and_three_numbers_a_day_per_session(self):
+		ghost = self.ghost()
+		for i in range(3):
+			self.send(phone=f"+9198000001{i:02d}", ghost=ghost)
+		with self.assertRaises(PhoneLoginError) as ctx:
+			self.send(phone="+919800000199", ghost=ghost)
+		self.assertEqual(ctx.exception.code, "limit")
+		self.send(phone="+919800000100", ghost=ghost)
+		self.send(phone="+919800000101", ghost=ghost)
+		with self.assertRaises(PhoneLoginError):
+			self.send(phone="+919800000102", ghost=ghost)  # the sixth send this hour
+
+	def test_ten_sends_an_hour_per_ip(self):
+		for i in range(10):
+			self.send(phone=f"+9198000002{i:02d}", ip="10.9.9.9")
+		with self.assertRaises(PhoneLoginError) as ctx:
+			self.send(phone="+919800000299", ip="10.9.9.9")
+		self.assertEqual(ctx.exception.code, "limit")
+		self.send(phone="+919800000299", ip="10.9.9.10")
+
+	def test_another_sessions_code_for_the_same_number_stays_alive(self):
+		mine, theirs = self.ghost(), self.ghost()
+		self.send(ghost=mine)
+		self.send(ghost=theirs)
+		rows = frappe.get_all("OTP", filters={"purpose": "Phone Login", "status": "Valid"}, pluck="user")
+		self.assertEqual(sorted(rows), sorted([mine, theirs]))
