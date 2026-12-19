@@ -119,6 +119,13 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 	if current_user.startswith("ghost_") and current_user != ghost_email:
 		ghost_email = current_user
 
+	# Only the caller's own ghost session may be converted. A signed-in non-ghost caller may only
+	# repeat a conversion that already renamed its ghost to itself (the retry branch below).
+	if not current_user.startswith("ghost_"):
+		is_retry = current_user == real_email and not frappe.db.exists("User", ghost_email)
+		if not is_retry:
+			frappe.throw(_("Sign-in must start from a guest session."), frappe.PermissionError)
+
 	if not frappe.db.exists("User", ghost_email):
 		# The ghost may have already been renamed on a previous request that timed out on the
 		# client side. After rename_doc completes, the caller's OAuth token is re-associated
