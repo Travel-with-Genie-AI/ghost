@@ -296,20 +296,29 @@ class TestCleanUp(unittest.TestCase):
 		self.assertEqual(roles, ["System Manager"])
 		frappe.db.delete("Custom DocPerm", {"parent": "OTP"})
 
-	def test_stored_codes_are_emptied_and_rows_without_a_hash_expire(self):
+	def test_the_patch_hashes_live_codes_empties_the_clear_ones_and_expires_rows_with_neither(self):
 		from ghost.patches.v2_0.scrub_stored_codes import execute
 
-		frappe.db.delete("OTP", {"email": "guard_scrub@example.com"})
-		name = generate(email="guard_scrub@example.com", purpose="Conversion", send=False)["name"]
-		frappe.db.sql("update `tabOTP` set otp_code = '123456', code_hash = NULL where name = %s", name)
+		address = "guard_scrub@example.com"
+		frappe.db.delete("OTP", {"email": address})
+		neither = generate(email=address, purpose="Conversion", send=False)["name"]
+		live = generate(email=address, purpose="Conversion", send=False)["name"]
+		# As the old code left them: the code in clear and no hash, and one row with neither.
+		frappe.db.sql("update `tabOTP` set otp_code = '123456', code_hash = NULL where name = %s", live)
+		frappe.db.sql(
+			"update `tabOTP` set status = 'Valid', otp_code = NULL, code_hash = NULL where name = %s", neither
+		)
 		frappe.get_doc(
-			{"doctype": "Version", "ref_doctype": "OTP", "docname": name, "data": "{}"}
+			{"doctype": "Version", "ref_doctype": "OTP", "docname": live, "data": "{}"}
 		).insert(ignore_permissions=True)
 		execute()
-		row = frappe.db.get_value("OTP", name, ["otp_code", "status"], as_dict=True)
+		row = frappe.db.get_value("OTP", live, ["otp_code", "status", "code_hash"], as_dict=True)
 		self.assertFalse(row.otp_code)
-		self.assertEqual(row.status, "Expired")
+		self.assertEqual(row.status, "Valid", "a guest mid sign-in keeps their code")
+		self.assertEqual(row.code_hash, otp_guard.code_hash(live, "123456"))
+		self.assertEqual(frappe.db.get_value("OTP", neither, "status"), "Expired")
 		self.assertFalse(frappe.db.exists("Version", {"ref_doctype": "OTP"}))
+		self.assertEqual(verify("123456", email=address, purpose="Conversion"), {"valid": True})
 
 	def test_a_code_left_in_clear_by_an_old_worker_still_works_once(self):
 		"""Between migrate and restart the old code may still write a code in clear."""
@@ -440,3 +449,100 @@ class TestAddressGuards(unittest.TestCase):
 			t.join(30)
 		self.assertEqual(sorted(results), ["refused"] * 5 + ["sent"])
 		self.assertEqual(frappe.db.count("OTP", {"email": address}), 1)
+
+
+class TestCodeEmails(unittest.TestCase):
+	SENDER = "guard_codes_sender@example.com"
+	SUBJECT = "Your guard code"
+
+	def setUp(self):
+		frappe.set_user("Administrator")
+		if not frappe.db.exists("Email Account", "Guard Codes"):
+			frappe.get_doc(
+				{
+					"doctype": "Email Account",
+					"name": "Guard Codes",
+					"email_account_name": "Guard Codes",
+					"email_id": self.SENDER,
+				}
+			).db_insert()
+		if not frappe.db.exists("Email Template", "Guard Code"):
+			frappe.get_doc(
+				{
+					"doctype": "Email Template",
+					"name": "Guard Code",
+					"subject": " " + self.SUBJECT,
+					"response": "Your code is {{ otp_code }}",
+				}
+			).db_insert()
+		self._saved = {
+			f: frappe.db.get_single_value("Ghost Settings", f) for f in ("email_account", "email_template")
+		}
+		frappe.db.set_single_value("Ghost Settings", {"email_account": "Guard Codes", "email_template": "Guard Code"})
+		frappe.clear_document_cache("Ghost Settings", "Ghost Settings")
+
+	def tearDown(self):
+		frappe.db.set_single_value("Ghost Settings", self._saved)
+		frappe.clear_document_cache("Ghost Settings", "Ghost Settings")
+
+	def test_code_emails_are_emptied_once_sent(self):
+		from ghost.sender import send_otp_email
+
+		with mock.patch("frappe.sendmail") as sendmail:
+			send_otp_email("123456", "guard_to@example.com", frappe.get_single("Ghost Settings"), otp_name="OTP-X")
+		self.assertIs(sendmail.call_args.kwargs.get("redact_message_after_send"), True)
+
+	def _queued(self, subject, sender, status="Sent"):
+		name = frappe.generate_hash(length=12)
+		frappe.get_doc(
+			{
+				"doctype": "Email Queue",
+				"name": name,
+				"sender": sender,
+				"status": status,
+				"message": f"Subject: {subject}\nFrom: {sender}\nTo: guard_to@example.com\n\nYour code is 123456",
+			}
+		).db_insert()
+		frappe.get_doc(
+			{
+				"doctype": "Email Queue Recipient",
+				"name": frappe.generate_hash(length=12),
+				"parent": name,
+				"parenttype": "Email Queue",
+				"parentfield": "recipients",
+				"recipient": "guard_to@example.com",
+				"status": status,
+			}
+		).db_insert()
+		return name
+
+	def test_the_patch_deletes_sent_code_emails_and_nothing_else(self):
+		from ghost.patches.v2_0.delete_sent_code_emails import execute
+
+		code_email = self._queued(self.SUBJECT, f"Hoppily <{self.SENDER}>")
+		kept = [
+			self._queued(self.SUBJECT, "someone_else@example.com"),
+			self._queued("Re: " + self.SUBJECT, self.SENDER),
+			self._queued("Your booking", self.SENDER),
+			self._queued(self.SUBJECT, self.SENDER, status="Not Sent"),
+		]
+		execute()
+		self.assertFalse(frappe.db.exists("Email Queue", code_email))
+		self.assertFalse(frappe.db.exists("Email Queue Recipient", {"parent": code_email}))
+		for name in kept:
+			self.assertTrue(frappe.db.exists("Email Queue", name), name)
+		frappe.db.delete("Email Queue Recipient", {"parent": ["in", kept]})
+		frappe.db.delete("Email Queue", {"name": ["in", kept]})
+
+	def test_the_patch_leaves_everything_when_the_subject_is_a_template(self):
+		from ghost.patches.v2_0.delete_sent_code_emails import execute
+
+		frappe.db.set_value("Email Template", "Guard Code", "subject", "Code for {{ email }}")
+		try:
+			name = self._queued("Code for x", self.SENDER)
+			execute()
+			self.assertTrue(frappe.db.exists("Email Queue", name))
+		finally:
+			frappe.db.set_value("Email Template", "Guard Code", "subject", " " + self.SUBJECT)
+		frappe.db.delete("Email Queue Recipient", {"parent": name})
+		frappe.db.delete("Email Queue", {"name": name})

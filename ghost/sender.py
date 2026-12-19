@@ -43,8 +43,15 @@ def send_otp_email(otp_code, email, settings, **kwargs):
 		subject = email_template.get_formatted_subject(doc)
 		message = email_template.get_formatted_response(doc)
 
+		# Once sent, Frappe replaces the queued message with a placeholder, so the Email Queue
+		# does not keep the code in clear for the month it keeps sent mail.
 		frappe.sendmail(
-			recipients=[email], sender=email_account.email_id, subject=subject, message=message, delayed=False
+			recipients=[email],
+			sender=email_account.email_id,
+			subject=subject,
+			message=message,
+			delayed=False,
+			redact_message_after_send=True,
 		)
 
 		# frappe.sendmail(delayed=False) still only *queues* the email — the
