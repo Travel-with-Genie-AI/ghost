@@ -38,7 +38,9 @@ docs {
   **Required:** `mobile_no`.
 
   Rejects with a ValidationError if the number is already associated
-  with a *different* user account.
+  with a *different* user account, or is another account's number
+  confirmed on WhatsApp (`verified_phone`). An account with a
+  `verified_phone` cannot change its number here.
 
   **Response:**
     {"success": true, "user", "mobile_no"}

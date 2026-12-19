@@ -2,6 +2,10 @@
 
 ## [Unreleased] - 2026-12-19
 
+### Added
+- Phone (WhatsApp) sign-in, switched off: `ghost.api.phone.options`, `send_code` and `verify_code`; Ghost Settings `phone_login_mode` (Off, Test numbers, On; default Off) and test numbers; User custom fields `verified_phone` (unique) and `phone_verified_at`; OTP purpose `Phone Login` and field `ip_hash`; hooks `ghost_phone_verified` and `ghost_phone_alert`. `get_user_details` returns `verified_phone`, and `update_mobile_number` refuses to change or take a verified number. Migrate creates the fields.
+- `complete_conversion`, the part of a sign-in after the code is checked, shared by email and phone.
+
 ### Security
 - `convert_to_real_user` converts only the caller's own ghost session. `ghost_email` from the request is ignored, and the target must be a real email address of an enabled account.
 - One-time codes are stored as a keyed hash, die after 5 wrong guesses and work once.

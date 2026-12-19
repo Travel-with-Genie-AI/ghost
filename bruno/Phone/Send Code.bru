@@ -1,0 +1,44 @@
+meta {
+  name: Send Code
+  type: http
+  seq: 2
+}
+
+post {
+  url: {{baseUrl}}/api/method/ghost.api.phone.send_code
+  body: json
+  auth: none
+}
+
+body:json {
+  {
+    "phone": "+91 98000 00001"
+  }
+}
+
+headers {
+  Authorization: Bearer {{accessToken}}
+}
+
+vars:pre-request {
+  baseUrl: http://localhost:8000
+  accessToken: PASTE_ACCESS_TOKEN_FROM_CREATE_GHOST_SESSION
+}
+
+docs {
+  ### Send a sign-in code to a phone (WhatsApp)
+
+  Needs a ghost session's bearer token (`Create Ghost Session.bru`).
+  Ghost Settings `phone_login_mode` must allow the number (`On`, or
+  `Test numbers` with the number listed), and `sms_sender` must name a
+  sender function in an installed app.
+
+  Optional: `turnstile_token`, checked only when site config has
+  `turnstile_secret_key`.
+
+  **Response:**
+    {"message": {"sent": true, "expires_in": 600, "resend_in": 30}}
+
+  **Refusal:** HTTP 400, or 429 with `retry_in`:
+    {"message": "...", "error_code": "wait", "retry_in": 21}
+}
