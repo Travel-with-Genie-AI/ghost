@@ -5,23 +5,28 @@ from frappe.utils import random_string, now_datetime, add_to_date
 from ghost.ghost.doctype.otp.otp import verify as ghost_verify_otp
 
 @frappe.whitelist(allow_guest=True)
-@frappe.rate_limiter.rate_limit(limit=10, seconds=600)
+@frappe.rate_limiter.rate_limit(limit=30, seconds=60 * 60)
 def login(otp, email=None, mobile_no=None, first_name=None, last_name=None, client_id=None):
 	"""
-	Centralized Authentication API.
+	Centralized Authentication API. Email only: `mobile_no` is refused, because a mobile number
+	anyone can type into a profile proves nothing about who is signing in.
 	"""
+	if mobile_no:
+		frappe.throw(_("Phone sign-in is not available on this endpoint."), frappe.ValidationError)
+	if not email:
+		frappe.throw(_("Please provide an email address"), frappe.ValidationError)
+
 	# Priority: 1. Backend Setting (Best Practice), 2. API Param (Override/Fallback)
 	backend_client_id = frappe.db.get_single_value("Ghost Settings", "client_id")
 	if backend_client_id:
 		client_id = backend_client_id
 
-	
-	if not email and not mobile_no:
-		frappe.throw(_("Please provide either Email or Mobile Number"))
 
 	# 1. Identify Context (Ghost vs Guest)
+	from ghost.api.ghost import is_ghost_user
+
 	current_user = frappe.session.user
-	is_ghost = current_user.startswith("ghost_")
+	is_ghost = is_ghost_user(current_user)
 	
 	user_to_login = None
 	
@@ -30,20 +35,18 @@ def login(otp, email=None, mobile_no=None, first_name=None, last_name=None, clie
 			# --- Scenario A: Ghost Conversion ---
 			from ghost.api.ghost import convert_to_real_user
 			
-			target_email = email or f"{mobile_no}@mobile.login"
-			
 			# Ghost App handles the merge/rename logic
 			# This will raise exception if OTP is invalid (if strictly enforced)
 			result = convert_to_real_user(
 				ghost_email=current_user, 
-				real_email=target_email, 
+				real_email=email, 
 				first_name=first_name, 
 				last_name=last_name, 
 				otp_code=otp
 			)
 			
 			# If successful, the user is now the target email
-			user_to_login = target_email
+			user_to_login = email
 			
 		else:
 			# --- Scenario B: Direct Login / Signup ---
@@ -51,19 +54,15 @@ def login(otp, email=None, mobile_no=None, first_name=None, last_name=None, clie
 			# 1. Verify OTP (Stateless verification)
 			# We use "Conversion" purpose for now as it shares the same flow intent (High security)
 			# or we could make this "Login" if we update OTP doctype options.
-			ghost_verify_otp(otp_code=otp, email=email, phone=mobile_no, purpose="Conversion")
+			ghost_verify_otp(otp_code=otp, email=email, purpose="Conversion")
 			
 			# 2. Find or Create User
-			if email:
-				user_to_login = frappe.db.get_value("User", {"email": email}, "name")
-				if not user_to_login:
-					# Create New User (Direct Signup)
-					user_to_login = create_new_user(email=email, first_name=first_name or email.split("@")[0], last_name=last_name)
-			elif mobile_no:
-				user_to_login = frappe.db.get_value("User", {"mobile_no": mobile_no}, "name")
-				if not user_to_login:
-					placeholder = f"{mobile_no}@mobile.login"
-					user_to_login = create_new_user(email=placeholder, mobile_no=mobile_no, first_name=first_name or mobile_no, last_name=last_name)
+			user_to_login = frappe.db.get_value("User", {"email": email}, "name")
+			if not user_to_login:
+				# Create New User (Direct Signup)
+				user_to_login = create_new_user(email=email, first_name=first_name or email.split("@")[0], last_name=last_name)
+			elif not frappe.db.get_value("User", user_to_login, "enabled"):
+				frappe.throw(_("This account is disabled. Please contact support."))
 
 		# 3. Perform Login
 		if user_to_login:

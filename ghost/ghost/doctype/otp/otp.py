@@ -60,7 +60,11 @@ def _is_sandboxed(settings, email=None):
 	  production traffic, since real users' emails won't match it. Intended
 	  for load/QA testing against a live site without disrupting real OTP
 	  delivery.
+
+	Neither counts unless site config has ``ghost_otp_sandbox: 1``.
 	"""
+	if not otp_guard.sandbox_allowed():
+		return False
 	if getattr(settings, "sandbox_mode", 0):
 		return True
 	domain = (getattr(settings, "sandbox_email_domain", None) or "").strip().lstrip("@").lower()
@@ -70,6 +74,8 @@ def _is_sandboxed(settings, email=None):
 
 
 def generate(email=None, phone=None, purpose=None, user=None, send=True):
+	# The row records who asked, never who the caller claims to be: `user` is ignored.
+	user = frappe.session.user if frappe.session.user not in ("Guest", "Administrator") else None
 	settings = frappe.get_single("Ghost Settings")
 	delivery_method = settings.otp_delivery_type or "Email"
 
@@ -89,12 +95,11 @@ def generate(email=None, phone=None, purpose=None, user=None, send=True):
 		}
 	# ─────────────────────────────────────────────────────────────────────────
 
-	if not settings.allow_anonymous_otp:
-		if delivery_method in ["Email", "Both"] and not email:
-			frappe.throw(_(f"Email is required for {delivery_method} delivery method"))
-
-		if delivery_method in ["SMS", "Both"] and not phone:
-			frappe.throw(_(f"Phone is required for {delivery_method} delivery method"))
+	if delivery_method in ["Email", "Both"] and not email:
+		frappe.throw(_(f"Email is required for {delivery_method} delivery method"))
+	if delivery_method in ["SMS", "Both"] and not phone:
+		frappe.throw(_(f"Phone is required for {delivery_method} delivery method"))
+	otp_guard.check_send_allowed(email=email, phone=phone, max_sends=settings.max_otp_attempts)
 	if not purpose:
 		purpose = "Login"
 
@@ -108,10 +113,6 @@ def generate(email=None, phone=None, purpose=None, user=None, send=True):
 	else:
 		characters = string.ascii_lowercase + string.digits
 		otp_code = "".join(secrets.choice(characters) for _ in range(otp_length))
-
-	user_otps = get_user_otps(user=user, phone=phone, email=email)
-	if len(user_otps) >= settings.max_otp_attempts:
-		frappe.throw(_("You have reached the maximum number of OTP attempts. Please try again after 1 hour."))
 
 	# The code itself is never stored: only a keyed hash of it, which needs the row's name.
 	otp_doc = frappe.get_doc(
@@ -231,14 +232,3 @@ def check_code(otp_name, otp_code):
 	if dead:
 		frappe.throw(_("Too many wrong codes. Please request a new one."))
 	frappe.throw(_("Invalid OTP"))
-
-
-def get_user_otps(user=None, phone=None, email=None):
-	filters = {"creation": [">=", add_to_date(now_datetime(), hours=-1)]}
-	if user:
-		filters["user"] = user
-	if phone:
-		filters["phone"] = phone
-	if email:
-		filters["email"] = email
-	return frappe.get_all("OTP", filters=filters)

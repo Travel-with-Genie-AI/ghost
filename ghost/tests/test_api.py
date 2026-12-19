@@ -333,8 +333,12 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 			u.last_name = "Durable"
 			u.save(ignore_permissions=True)
 		
-		# 3. Create app-owned ghost-linked data (OTP.user)
-		otp_result = generate_otp(email="manual_migration_source@example.com", purpose="Login", user=ghost_email, send=False)
+		# 3. Create app-owned ghost-linked data (OTP.user). The row records the session user
+		# that asked for the code, so the ghost asks.
+		frappe.db.delete("OTP", {"email": "manual_migration_source@example.com"})
+		frappe.set_user(ghost_email)
+		otp_result = generate_otp(email="manual_migration_source@example.com", purpose="Login", send=False)
+		frappe.set_user("Administrator")
 		otp_name = otp_result.get("name")
 		self.assertTrue(otp_name)
 		self.assertEqual(frappe.db.get_value("OTP", otp_name, "user"), ghost_email)

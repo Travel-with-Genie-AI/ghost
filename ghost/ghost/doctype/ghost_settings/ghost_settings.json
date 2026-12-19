@@ -145,14 +145,14 @@
         },
         {
             "default": "0",
-            "description": "If enabled, allows generating OTPs without email or phone. The OTP code will be returned in the API response.",
+            "description": "No longer used. Codes always need an address.",
             "fieldname": "allow_anonymous_otp",
             "fieldtype": "Check",
             "label": "Allow Anonymous OTP"
         },
         {
             "default": "0",
-            "description": "Sandbox mode bypasses real OTP generation and delivery. Use only in development/QA environments. Authentication will succeed only with the Sandbox OTP code below.",
+            "description": "Works only when site config has ghost_otp_sandbox: 1. Sandbox mode bypasses real OTP generation and delivery. Use only in development/QA environments. Authentication will succeed only with the Sandbox OTP code below.",
             "fieldname": "sandbox_mode",
             "fieldtype": "Check",
             "label": "Sandbox Mode"
@@ -168,18 +168,18 @@
         },
         {
             "depends_on": "eval:doc.sandbox_mode==0",
-            "description": "Optional: OTP requests for emails ending in this domain get the fixed Sandbox OTP above, with no real send, independent of Sandbox Mode, so real users are unaffected. Leave blank to disable. Example: loadtest.internal",
+            "description": "Optional: OTP requests for emails ending in this domain get the fixed Sandbox OTP above, with no real send, independent of Sandbox Mode, so real users are unaffected. Leave blank to disable. Example: loadtest.internal. Works only when site config has ghost_otp_sandbox: 1.",
             "fieldname": "sandbox_email_domain",
             "fieldtype": "Data",
             "label": "Sandbox Email Domain (scoped)"
         },
         {
             "default": "5",
-            "description": "Maximum number of OTP Attempts for a user[email/phone] per hour",
+            "description": "At most this many codes to one email address in 15 minutes, and 30 seconds between two.",
             "fieldname": "max_otp_attempts",
             "fieldtype": "Int",
             "in_list_view": 1,
-            "label": "Max OTP Attempts",
+            "label": "Codes per address in 15 minutes",
             "reqd": 1
         },
         {
@@ -246,7 +246,7 @@
     ],
     "issingle": 1,
     "links": [],
-    "modified": "2026-02-23 15:58:00.000000",
+    "modified": "2026-12-19 18:00:00.000000",
     "modified_by": "Administrator",
     "module": "Ghost",
     "name": "Ghost Settings",

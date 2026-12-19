@@ -81,3 +81,128 @@ class TestCodes(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError) as ctx:
 			verify(code, email=EMAIL, purpose="Conversion")
 		self.assertIn("expired", str(ctx.exception))
+
+
+class TestSendLimits(unittest.TestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		s = frappe.get_single("Ghost Settings")
+		s.sandbox_mode = 0
+		s.otp_delivery_type = "Email"
+		s.max_otp_attempts = 5
+		s.save()
+		frappe.db.delete("OTP", {"email": ["like", "guard_limit%"]})
+		self._cooldown = otp_guard.RESEND_COOLDOWN_SECONDS
+
+	def tearDown(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = self._cooldown
+		frappe.conf.pop("ghost_otp_sandbox", None)
+
+	def test_a_second_code_inside_30_seconds_is_refused_with_the_wait(self):
+		generate(email="guard_limit_a@example.com", purpose="Conversion", send=False)
+		with self.assertRaises(otp_guard.TooSoon) as ctx:
+			generate(email="guard_limit_a@example.com", purpose="Conversion", send=False)
+		self.assertTrue(0 < ctx.exception.retry_in <= 30)
+
+	def test_the_cap_counts_the_address_whatever_user_the_caller_names(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 0
+		for _i in range(5):
+			generate(email="guard_limit_b@example.com", purpose="Conversion", user=None, send=False)
+		for user in (None, "Administrator", "Guest"):
+			with self.assertRaises(otp_guard.TooSoon):
+				generate(email="guard_limit_b@example.com", purpose="Conversion", user=user, send=False)
+
+	def test_the_cap_frees_up_after_fifteen_minutes(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = 0
+		for _i in range(5):
+			generate(email="guard_limit_c@example.com", purpose="Conversion", send=False)
+		frappe.db.sql(
+			"update `tabOTP` set creation = creation - interval 16 minute where email = %s",
+			"guard_limit_c@example.com",
+		)
+		generate(email="guard_limit_c@example.com", purpose="Conversion", send=False)
+
+	def test_the_row_records_who_asked_never_who_the_caller_names(self):
+		out = generate(email="guard_limit_e@example.com", purpose="Conversion", user="Administrator", send=False)
+		self.assertIsNone(frappe.db.get_value("OTP", out["name"], "user"))
+
+	def test_a_code_needs_an_address(self):
+		with self.assertRaises(frappe.ValidationError):
+			generate(purpose="Conversion", send=False)
+
+	def test_the_sandbox_code_needs_the_site_config_flag(self):
+		frappe.db.set_single_value("Ghost Settings", "sandbox_mode", 1)
+		frappe.clear_document_cache("Ghost Settings", "Ghost Settings")
+		sandbox = frappe.db.get_single_value("Ghost Settings", "sandbox_otp")
+		try:
+			with self.assertRaises(frappe.ValidationError):
+				verify(sandbox, email="guard_limit_d@example.com", purpose="Conversion")
+			frappe.conf["ghost_otp_sandbox"] = 1
+			self.assertTrue(verify(sandbox, email="guard_limit_d@example.com", purpose="Conversion")["valid"])
+		finally:
+			frappe.db.set_single_value("Ghost Settings", "sandbox_mode", 0)
+			frappe.clear_document_cache("Ghost Settings", "Ghost Settings")
+
+
+class TestEndpoints(unittest.TestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		frappe.local.response = frappe._dict()
+
+	def tearDown(self):
+		frappe.set_user("Administrator")
+
+	def test_send_otp_refuses_a_phone(self):
+		from ghost.api.otp import send_otp
+
+		send_otp(phone="+919876543210", purpose="Conversion")
+		self.assertEqual(frappe.local.response.get("http_status_code"), 400)
+
+	def test_send_otp_answers_429_with_the_wait(self):
+		from ghost.api.otp import send_otp
+
+		email = "guard_limit_endpoint@example.com"
+		frappe.db.delete("OTP", {"email": email})
+		generate(email=email, purpose="Conversion", send=False)
+		send_otp(email=email, purpose="Conversion")
+		self.assertEqual(frappe.local.response.get("http_status_code"), 429)
+		self.assertTrue(0 < frappe.local.response.get("retry_in") <= 30)
+
+	def test_validate_otp_is_not_an_endpoint(self):
+		from ghost.api import otp as api
+
+		self.assertNotIn(api.validate_otp, frappe.whitelisted)
+		self.assertNotIn(api.validate_otp, frappe.guest_methods)
+
+	def test_login_refuses_a_mobile_number(self):
+		from ghost.api.auth import login
+
+		with self.assertRaises(frappe.ValidationError):
+			login(otp="123456", mobile_no="+919876543210")
+
+	def test_login_never_signs_in_to_a_disabled_account(self):
+		from ghost.api.auth import login
+
+		email = "guard_login_disabled@example.com"
+		if not frappe.db.exists("User", email):
+			frappe.get_doc(
+				{"doctype": "User", "email": email, "first_name": "T", "send_welcome_email": 0}
+			).insert(ignore_permissions=True)
+		frappe.db.set_value("User", email, "enabled", 0)
+		frappe.db.delete("OTP", {"email": email})
+		code = generate(email=email, purpose="Conversion", send=False)["otp_code"]
+		frappe.set_user("Guest")
+		with self.assertRaises(frappe.ValidationError):
+			login(otp=code, email=email)
+
+	def test_send_otp_and_login_are_rate_limited_per_ip(self):
+		import inspect
+
+		from ghost.api import auth, otp
+
+		send_source = inspect.getsource(otp.send_otp)
+		login_source = inspect.getsource(auth.login)
+		self.assertIn("rate_limit", send_source)
+		self.assertIn("rate_limit", login_source)
+		self.assertIn("limit=20, seconds=60 * 60", send_source)
+		self.assertIn("limit=30, seconds=60 * 60", login_source)

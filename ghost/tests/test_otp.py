@@ -77,6 +77,10 @@ class TestSandboxOTP(unittest.TestCase):
 
 	SANDBOX_OTP = "000141"
 
+	def setUp(self):
+		# The sandbox code counts only on a site whose config allows it.
+		frappe.conf["ghost_otp_sandbox"] = 1
+
 	def _enable_sandbox(self):
 		# Use direct DB writes so this works even before bench migrate has
 		# added the new columns to the test database schema.
@@ -105,6 +109,7 @@ class TestSandboxOTP(unittest.TestCase):
 	def tearDown(self):
 		# Always restore sandbox=off so other test classes are not affected.
 		self._disable_sandbox()
+		frappe.conf.pop("ghost_otp_sandbox", None)
 
 	# ── Tests ────────────────────────────────────────────────────────────────
 
