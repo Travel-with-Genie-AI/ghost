@@ -70,3 +70,14 @@ def expire_otps():
 	except Exception as e:
 		frappe.log_error(f"Error in expire_otps scheduled function: {e}", "OTP Expiration")
 		return {"expired_count": 0, "error": e}
+
+
+def purge_old_otps():
+	"""Delete one-time codes older than a week. Nothing reads them after they expire."""
+	from ghost.otp_guard import KEEP_DAYS
+
+	cutoff = add_days(now_datetime(), -KEEP_DAYS)
+	count = frappe.db.count("OTP", {"creation": ["<", cutoff]})
+	if count:
+		frappe.db.delete("OTP", {"creation": ["<", cutoff]})
+	return count

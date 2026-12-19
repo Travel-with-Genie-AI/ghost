@@ -206,3 +206,63 @@ class TestEndpoints(unittest.TestCase):
 		self.assertIn("rate_limit", login_source)
 		self.assertIn("limit=20, seconds=60 * 60", send_source)
 		self.assertIn("limit=30, seconds=60 * 60", login_source)
+
+
+class TestCleanUp(unittest.TestCase):
+	def setUp(self):
+		frappe.set_user("Administrator")
+		otp_guard.RESEND_COOLDOWN_SECONDS, self._cooldown = 0, otp_guard.RESEND_COOLDOWN_SECONDS
+
+	def tearDown(self):
+		otp_guard.RESEND_COOLDOWN_SECONDS = self._cooldown
+
+	def test_rows_older_than_seven_days_are_deleted(self):
+		from ghost.tasks import purge_old_otps
+
+		frappe.db.delete("OTP", {"email": "guard_purge@example.com"})
+		old = generate(email="guard_purge@example.com", purpose="Conversion", send=False)["name"]
+		frappe.db.sql("update `tabOTP` set creation = creation - interval 8 day where name = %s", old)
+		new = generate(email="guard_purge@example.com", purpose="Conversion", send=False)["name"]
+		purge_old_otps()
+		self.assertFalse(frappe.db.exists("OTP", old))
+		self.assertTrue(frappe.db.exists("OTP", new))
+
+	def test_the_purge_is_scheduled_daily(self):
+		from ghost import hooks
+
+		self.assertIn("ghost.tasks.purge_old_otps", hooks.scheduler_events["daily"])
+
+	def test_only_system_manager_keeps_custom_permissions_on_otp(self):
+		from ghost.patches.v2_0.lock_otp_permissions import execute
+
+		frappe.db.delete("Custom DocPerm", {"parent": "OTP"})
+		for role in ("Guest", "System Manager"):
+			frappe.get_doc(
+				{
+					"doctype": "Custom DocPerm",
+					"parent": "OTP",
+					"parenttype": "DocType",
+					"parentfield": "permissions",
+					"role": role,
+					"read": 1,
+				}
+			).insert(ignore_permissions=True)
+		execute()
+		roles = frappe.get_all("Custom DocPerm", filters={"parent": "OTP"}, pluck="role")
+		self.assertEqual(roles, ["System Manager"])
+		frappe.db.delete("Custom DocPerm", {"parent": "OTP"})
+
+	def test_stored_codes_are_emptied_and_rows_without_a_hash_expire(self):
+		from ghost.patches.v2_0.scrub_stored_codes import execute
+
+		frappe.db.delete("OTP", {"email": "guard_scrub@example.com"})
+		name = generate(email="guard_scrub@example.com", purpose="Conversion", send=False)["name"]
+		frappe.db.sql("update `tabOTP` set otp_code = '123456', code_hash = NULL where name = %s", name)
+		frappe.get_doc(
+			{"doctype": "Version", "ref_doctype": "OTP", "docname": name, "data": "{}"}
+		).insert(ignore_permissions=True)
+		execute()
+		row = frappe.db.get_value("OTP", name, ["otp_code", "status"], as_dict=True)
+		self.assertFalse(row.otp_code)
+		self.assertEqual(row.status, "Expired")
+		self.assertFalse(frappe.db.exists("Version", {"ref_doctype": "OTP"}))
