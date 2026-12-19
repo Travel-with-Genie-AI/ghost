@@ -1,12 +1,28 @@
 import frappe
 import unittest
+from unittest import mock
 from ghost.api.auth import login, refresh_bearer_token, generate_oauth_tokens
 from ghost.api.ghost import create_ghost_session
 from ghost.ghost.doctype.otp.otp import verify as ghost_verify_otp
 from ghost.api.otp import send_otp
 
+
+def _send_code(**kwargs):
+	"""Call the send_otp endpoint and return the code it sent. The OTP row keeps only a hash of
+	the code, so the test takes it from the sender instead."""
+	with mock.patch(
+		"ghost.ghost.doctype.otp.otp.send_otp", return_value={"status": "sent", "method": "email"}
+	) as sender:
+		send_otp(**kwargs)
+	return sender.call_args.kwargs["otp_code"] if sender.called else None
+
 class TestGhostAuth(unittest.TestCase):
 	def setUp(self):
+		# Roles first: Ghost Settings links to them and refuses to save otherwise.
+		for role in ("Ghost", "Customer"):
+			if not frappe.db.exists("Role", role):
+				frappe.get_doc({"doctype": "Role", "role_name": role}).insert(ignore_permissions=True)
+
 		# 1. Setup Ghost Settings
 		settings = frappe.get_single("Ghost Settings")
 		settings.enable_ghost_feature = 1
@@ -20,14 +36,6 @@ class TestGhostAuth(unittest.TestCase):
 		settings.default_user_role = "Customer"
 		settings.save()
 		
-		# Ensure Ghost Role exists
-		if not frappe.db.exists("Role", "Ghost"):
-			frappe.get_doc({"doctype": "Role", "role_name": "Ghost"}).insert(ignore_permissions=True)
-		
-		# Ensure Customer Role exists (for default role test)
-		if not frappe.db.exists("Role", "Customer"):
-			frappe.get_doc({"doctype": "Role", "role_name": "Customer"}).insert(ignore_permissions=True)
-
 		# Clear OTPs for clean state
 		frappe.db.delete("OTP")
 		frappe.db.commit()
@@ -42,8 +50,7 @@ class TestGhostAuth(unittest.TestCase):
 
 		# 1. Send OTP (Simulate)
 		# We cheat and just look at the DB, assuming send_otp works (tested elsewhere)
-		send_otp(email=email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": email, "purpose": "Conversion"}, "otp_code")
+		otp_code = _send_code(email=email, purpose="Conversion")
 		
 		# 2. Login (This should CREATE the user)
 		# We simulate guest session
@@ -79,8 +86,7 @@ class TestGhostAuth(unittest.TestCase):
 			
 		# 3. Login
 		# Note: We need a valid OTP for the REACT email
-		send_otp(email=real_email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": real_email}, "otp_code")
+		otp_code = _send_code(email=real_email, purpose="Conversion")
 
 		response = login(otp=otp_code, email=real_email)
 		frappe.set_user("Administrator")
@@ -106,8 +112,7 @@ class TestGhostAuth(unittest.TestCase):
 			user.save(ignore_permissions=True)
 
 		# 1. Generate OTP
-		send_otp(email=email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": email}, "otp_code")
+		otp_code = _send_code(email=email, purpose="Conversion")
 		
 		# 2. Create Real Client ID
 		client_id = "test_client_id"

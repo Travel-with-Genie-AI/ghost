@@ -7,8 +7,9 @@ import string
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import add_to_date, get_datetime, now_datetime
+from frappe.utils import add_to_date, cint, get_datetime, now_datetime
 
+from ghost import otp_guard
 from ghost.sender import send_otp
 
 
@@ -112,10 +113,10 @@ def generate(email=None, phone=None, purpose=None, user=None, send=True):
 	if len(user_otps) >= settings.max_otp_attempts:
 		frappe.throw(_("You have reached the maximum number of OTP attempts. Please try again after 1 hour."))
 
+	# The code itself is never stored: only a keyed hash of it, which needs the row's name.
 	otp_doc = frappe.get_doc(
 		{
 			"doctype": "OTP",
-			"otp_code": otp_code,
 			"email": email,
 			"phone": phone,
 			"purpose": purpose,
@@ -124,8 +125,10 @@ def generate(email=None, phone=None, purpose=None, user=None, send=True):
 			"status": "Valid",
 		}
 	)
-
 	otp_doc.insert(ignore_permissions=True)
+	frappe.db.set_value(
+		"OTP", otp_doc.name, "code_hash", otp_guard.code_hash(otp_doc.name, otp_code), update_modified=False
+	)
 
 	send_results = []
 	send_error = None
@@ -184,53 +187,50 @@ def verify(otp_code, email=None, phone=None, purpose=None):
 		frappe.throw(_("Invalid OTP"))
 	# ─────────────────────────────────────────────────────────────────────────
 
-	otp_doc = None
-	if not purpose:
-		purpose = "Login"
-
-	if email and frappe.db.exists(
-
-		"OTP", {"otp_code": otp_code, "email": email, "status": "Valid", "purpose": purpose}
-	):
-		otp_doc = frappe.get_doc(
-			"OTP",
-			{"otp_code": otp_code, "email": email, "status": "Valid", "purpose": purpose},
-		)
-	elif phone and frappe.db.exists(
-		"OTP", {"otp_code": otp_code, "phone": phone, "status": "Valid", "purpose": purpose}
-	):
-		otp_doc = frappe.get_doc(
-			"OTP",
-			{"otp_code": otp_code, "phone": phone, "status": "Valid", "purpose": purpose},
-		)
-	
-	else:
-		settings = frappe.get_single("Ghost Settings")
-		if settings.allow_anonymous_otp and not email and not phone:
-			if frappe.db.exists(
-				"OTP", {"otp_code": otp_code, "status": "Valid", "purpose": purpose}
-			):
-				otp_doc = frappe.get_doc(
-					"OTP",
-					{"otp_code": otp_code, "status": "Valid", "purpose": purpose},
-				)
-
-
-
-
-	if not otp_doc:
+	if not email and not phone:
 		frappe.throw(_("Invalid OTP"))
+	filters = {"status": "Valid", "purpose": purpose or "Login"}
+	if email:
+		filters["email"] = email
+	else:
+		filters["phone"] = phone
+	name = frappe.db.get_value("OTP", filters, "name", order_by="creation desc")
+	if not name:
+		frappe.throw(_("Invalid OTP"))
+	return check_code(name, otp_code)
 
 
-	otp_doc.check_expiry()
-
-	if otp_doc.status == "Expired":
+def check_code(otp_name, otp_code):
+	"""Check `otp_code` against one OTP row. A right code is used up; a wrong one is counted, and
+	the fifth kills the row. The row is locked, so two requests cannot both use one code, and the
+	count is committed before the error is raised, or the failed request would roll it back."""
+	row = frappe.db.get_value(
+		"OTP",
+		otp_name,
+		["name", "status", "expiry", "code_hash", "wrong_guesses"],
+		as_dict=True,
+		for_update=True,
+	)
+	if not row or row.status != "Valid":
+		frappe.throw(_("Invalid OTP"))
+	if get_datetime(row.expiry) < now_datetime():
+		frappe.db.set_value("OTP", row.name, "status", "Expired", update_modified=False)
+		frappe.db.commit()
 		frappe.throw(_("OTP has expired"))
+	if otp_guard.code_matches(row.name, otp_code, row.code_hash):
+		frappe.db.set_value("OTP", row.name, "status", "Used")
+		return {"valid": True}
 
-	otp_doc.status = "Expired"
-	otp_doc.save(ignore_permissions=True)
-
-	return {"valid": True}
+	guesses = cint(row.wrong_guesses) + 1
+	dead = guesses >= otp_guard.MAX_WRONG_GUESSES
+	values = {"wrong_guesses": guesses}
+	if dead:
+		values["status"] = "Expired"
+	frappe.db.set_value("OTP", row.name, values, update_modified=False)
+	frappe.db.commit()
+	if dead:
+		frappe.throw(_("Too many wrong codes. Please request a new one."))
+	frappe.throw(_("Invalid OTP"))
 
 
 def get_user_otps(user=None, phone=None, email=None):

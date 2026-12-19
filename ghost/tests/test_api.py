@@ -396,14 +396,17 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 
 		# 4. Generate OTP
 		frappe.local.response = frappe._dict()
-		send_otp(email=real_email, purpose="Conversion")
+		with mock.patch(
+			"ghost.ghost.doctype.otp.otp.send_otp", return_value={"status": "sent", "method": "email"}
+		) as sender:
+			send_otp(email=real_email, purpose="Conversion")
 		resp = frappe.local.response
 		self.assertEqual(resp.get("http_status_code"), 200, f"Send OTP Failed: {resp}")
 
 		
 		otp_name = frappe.db.get_value("OTP", {"email": real_email, "purpose": "Conversion", "status": "Valid"}, "name")
 		self.assertTrue(otp_name, "OTP should be generated")
-		otp_code = frappe.db.get_value("OTP", otp_name, "otp_code")
+		otp_code = sender.call_args.kwargs["otp_code"]
 
 		
 		# 5. Attempt Convert WITH OTP -> Should Success
