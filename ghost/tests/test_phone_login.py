@@ -440,3 +440,116 @@ class TestSignIn(PhoneCase):
 		self.assertIn("leaky_hook", logged, "the log still says which hook failed")
 		for secret in ("9800000001", code):
 			self.assertNotIn(secret, logged)
+
+
+class TestEndpoints(PhoneCase):
+	def setUp(self):
+		super().setUp()
+		frappe.local.response = frappe._dict()
+		self._request_ip = getattr(frappe.local, "request_ip", None)
+		frappe.local.request_ip = "10.0.0.7"  # the rate-limit decorator reads it
+		patcher = mock.patch("ghost.api.phone._ip", return_value="10.0.0.7")
+		patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def tearDown(self):
+		frappe.local.request_ip = self._request_ip
+		super().tearDown()
+
+	def test_options_says_on_only_in_public_mode(self):
+		from ghost.api import phone as api
+
+		self.assertEqual(api.options(), {"whatsapp": True})
+		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Test numbers")
+		self.assertEqual(api.options(), {"whatsapp": False})
+		frappe.db.set_single_value("Ghost Settings", "phone_login_mode", "Off")
+		self.assertEqual(api.options(), {"whatsapp": False})
+		self.assertIn(api.options, frappe.guest_methods)
+
+	def test_send_then_verify_signs_the_guest_in(self):
+		from ghost.api import phone as api
+
+		ghost = self.ghost()
+		frappe.set_user(ghost)
+		self.assertEqual(api.send_code(phone=PHONE)["sent"], True)
+		out = api.verify_code(phone=PHONE, code=SENT[-1]["code"], first_name="Guest", last_name="User")
+		self.assertEqual(out["phone"], PHONE)
+		self.assertTrue(out["access_token"])
+
+	def test_a_refusal_is_an_http_error_with_a_code_and_the_wait(self):
+		from ghost.api import phone as api
+
+		otp_guard.RESEND_COOLDOWN_SECONDS = 30
+		ghost = self.ghost()
+		frappe.set_user(ghost)
+		api.send_code(phone=PHONE)
+		frappe.local.response = frappe._dict()
+		self.assertIsNone(api.send_code(phone=PHONE))
+		r = frappe.local.response
+		self.assertEqual((r.http_status_code, r.error_code), (429, "wait"))
+		self.assertTrue(r.retry_in > 0)
+		self.assertIn("wait", r.message)
+
+	def test_the_endpoints_are_not_open_to_guests(self):
+		from ghost.api import phone as api
+
+		self.assertNotIn(api.send_code, frappe.guest_methods)
+		self.assertNotIn(api.verify_code, frappe.guest_methods)
+
+	def test_an_unexpected_error_is_a_plain_400_and_its_log_holds_no_number_or_code(self):
+		from ghost.api import phone as api
+
+		ghost = self.ghost()
+		frappe.set_user(ghost)
+		api.send_code(phone=PHONE)
+		code = SENT[-1]["code"]
+		frappe.local.request_ip = "10.0.7.7"
+		boom = frappe.DuplicateEntryError(f"Duplicate entry '{PHONE}' for key 'verified_phone'")
+		with mock.patch("ghost.api.ghost.complete_conversion", side_effect=boom):
+			with AsIfInARequest(phone="98000 00001", code=code) as request:
+				frappe.local.response = frappe._dict()
+				self.assertIsNone(api.verify_code(phone="98000 00001", code=code))
+				self.assertEqual(frappe.local.form_dict.get("code"), code, "the request's form is put back")
+		frappe.set_user("Administrator")
+		r = frappe.local.response
+		self.assertEqual((r.http_status_code, r.error_code), (400, "send_failed"))
+		logged = request.error_logs()
+		self.assertIn("Phone sign-in: unexpected error", logged)
+		self.assertIn("DuplicateEntryError", logged)
+		for secret in ("9800000001", "98000 00001", code):
+			self.assertNotIn(secret, logged)
+
+	def test_the_request_form_is_out_of_reach_of_any_log_during_a_step(self):
+		from ghost.api import phone as api
+
+		seen = []
+		ghost = self.ghost()
+		frappe.set_user(ghost)
+		with mock.patch.object(
+			phone_login, "send_code", side_effect=lambda *a, **k: seen.append(dict(frappe.local.form_dict)) or {}
+		):
+			with AsIfInARequest(phone=PHONE):
+				api.send_code(phone=PHONE)
+		self.assertEqual(seen, [{}])
+
+	def test_the_profile_shows_the_proven_number_and_it_cannot_be_changed_or_taken(self):
+		from ghost.api import phone as api
+		from ghost.api.user_details import get_user_details, update_mobile_number
+
+		for name in frappe.get_all("User", filters={"verified_phone": PHONE}, pluck="name"):
+			frappe.delete_doc("User", name, force=True)
+		frappe.db.sql("update `tabUser` set mobile_no = NULL where mobile_no like '%%9800000001'")
+		ghost = self.ghost()
+		frappe.set_user(ghost)
+		api.send_code(phone=PHONE)
+		out = api.verify_code(phone=PHONE, code=SENT[-1]["code"])
+		frappe.set_user(out["user"])
+		self.assertEqual(get_user_details()["verified_phone"], PHONE)
+		with self.assertRaises(frappe.ValidationError):
+			update_mobile_number("+919800000555")
+		self.assertEqual(update_mobile_number("098000 00001")["mobile_no"], PHONE, "the same number is fine")
+		other = self.ghost()
+		frappe.set_user(other)
+		for typed in ("+91 98000 00001", "09800000001", "9800000001"):
+			with self.assertRaises(frappe.ValidationError, msg=typed):
+				update_mobile_number(typed)
