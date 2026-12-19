@@ -1,6 +1,6 @@
 {
     "actions": [],
-    "allow_import": 1,
+    "allow_import": 0,
     "autoname": "naming_series:",
     "creation": "2025-01-27 00:00:00",
     "doctype": "DocType",
@@ -11,6 +11,8 @@
         "section_break_wcri",
         "otp_code",
         "status",
+        "code_hash",
+        "wrong_guesses",
         "column_break_1",
         "expiry",
         "purpose",
@@ -25,9 +27,9 @@
         {
             "fieldname": "otp_code",
             "fieldtype": "Data",
-            "in_list_view": 1,
+            "hidden": 1,
             "label": "OTP Code",
-            "reqd": 1
+            "read_only": 1
         },
         {
             "default": "Valid",
@@ -36,8 +38,24 @@
             "in_list_view": 1,
             "in_standard_filter": 1,
             "label": "Status",
-            "options": "Valid\nExpired",
+            "options": "Valid\nUsed\nExpired",
             "reqd": 1
+        },
+        {
+            "fieldname": "code_hash",
+            "fieldtype": "Data",
+            "hidden": 1,
+            "label": "Code Hash",
+            "no_copy": 1,
+            "read_only": 1
+        },
+        {
+            "default": "0",
+            "fieldname": "wrong_guesses",
+            "fieldtype": "Int",
+            "label": "Wrong Guesses",
+            "non_negative": 1,
+            "read_only": 1
         },
         {
             "fieldname": "column_break_1",
@@ -115,7 +133,7 @@
     ],
     "index_web_pages_for_search": 1,
     "links": [],
-    "modified": "2026-12-19 12:00:00.000000",
+    "modified": "2026-12-19 18:00:00.000000",
     "modified_by": "Administrator",
     "module": "Ghost",
     "name": "OTP",
@@ -138,5 +156,5 @@
     "sort_field": "modified",
     "sort_order": "DESC",
     "states": [],
-    "track_changes": 1
+    "track_changes": 0
 }

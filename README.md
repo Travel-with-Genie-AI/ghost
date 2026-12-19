@@ -169,6 +169,18 @@ We've included a **Bruno collection** with ready-to-run API tests:
 
 **Mobile apps?** Works perfectly (no cookies needed).
 
+### One-time codes
+
+- Codes are stored only as a keyed hash (HMAC-SHA256 with the site's encryption key and the row name), never in clear. OTP rows are deleted after 7 days.
+- A code allows 5 wrong guesses, then it is dead. A right code works once. Only the newest code for an address is live.
+- 10 wrong guesses for one address in 24 hours, across all its codes, expire its live codes and lock it until the 24 hours are up: no new codes, and every check answers "try again later".
+- Per address and asker (the guest session, else the caller's IP): one code every 30 seconds and 5 in 15 minutes (`Codes per address in 15 minutes` in Ghost Settings). Per address, whoever asks: 12 in 15 minutes. Sends to one address run one at a time. `send_otp` answers 429 with `retry_in` (seconds) when asked too often.
+- A code whose email could not be sent is expired at once. Code emails are emptied in the Email Queue once sent.
+- Per IP: `send_otp` 20 calls an hour, `convert_to_real_user` 10 in 10 minutes.
+- Codes always need an email address. `send_otp` does not take phone numbers. `validate_otp` and `auth.login` are not endpoints.
+- `convert_to_real_user` converts only the caller's own ghost session, only to a real email address of an enabled account, and never to Administrator or a System Manager account (HTTP 400).
+- The sandbox code works only when site config has `ghost_otp_sandbox: 1` as well as the Ghost Settings switch.
+
 ---
 
 ## 📚 Full Documentation

@@ -2,33 +2,34 @@ import frappe
 import frappe.rate_limiter
 from frappe import _
 
+from ghost import otp_guard
 from ghost.ghost.doctype.otp.otp import generate as generate_otp
 from ghost.ghost.doctype.otp.otp import verify as verify_otp
 
 
 # API: POST /api/method/ghost.api.send_otp
 @frappe.whitelist(allow_guest=True, methods=["POST"])
-@frappe.rate_limiter.rate_limit(limit=10, seconds=3600)
+@frappe.rate_limiter.rate_limit(limit=20, seconds=60 * 60)
 def send_otp(email=None, phone=None, purpose=None, user=None):
 	"""
-	Send OTP API endpoint
+	Send a one-time code to an email address.
 
 	Args:
-	    email: Email address (required for Email delivery)
-	    phone: Phone number (required for SMS delivery)
+	    email: Email address (required)
+	    phone: Refused. Phone codes are not sent from this endpoint.
 	    purpose: Purpose of OTP (sign_up, reset_password, etc.)
-	    user: User link (optional)
+	    user: Accepted and ignored. The code row records the signed-in caller, if any.
 
 	Returns:
-	    Standardized response with OTP code and name
+	    200 when the code was sent, 400 for a bad request, 429 with `retry_in` (seconds)
+	    when codes are asked for too often, 502 when the send failed.
 	"""
+	if phone or not email:
+		frappe.local.response["http_status_code"] = 400
+		frappe.local.response["message"] = _("An email address is required")
+		return
 	try:
-		response = generate_otp(
-			email=email,
-			phone=phone,
-			purpose=purpose,
-			user=user,
-		)
+		response = generate_otp(email=email, purpose=purpose)
 
 		# Sandbox mode never actually sends (by design, `sent` is always
 		# False there); a real request with neither email nor phone has
@@ -47,6 +48,12 @@ def send_otp(email=None, phone=None, purpose=None, user=None):
 		frappe.local.response["http_status_code"] = 200
 		frappe.local.response["message"] = _("OTP generated successfully")
 
+	except otp_guard.TooSoon as e:
+		frappe.local.response["http_status_code"] = 429
+		frappe.local.response["message"] = str(e)
+		frappe.local.response["retry_in"] = e.retry_in
+		return
+
 	except frappe.ValidationError as e:
 		frappe.local.response["http_status_code"] = 400
 		frappe.local.response["message"] = str(e)
@@ -60,12 +67,11 @@ def send_otp(email=None, phone=None, purpose=None, user=None):
 		return
 
 
-# API: POST /api/method/ghost.api.validate_otp
-@frappe.whitelist(allow_guest=True, methods=["POST"])
-@frappe.rate_limiter.rate_limit(limit=10, seconds=600)
+# Not an endpoint: anyone could use it to guess and burn other people's codes. The
+# conversion and login endpoints check codes themselves. Kept for code that imports it.
 def validate_otp(otp_code, email=None, phone=None, purpose=None):
 	"""
-	Verify OTP API endpoint
+	Verify an OTP
 
 	Args:
 	    otp_code: The OTP code to verify
@@ -83,12 +89,9 @@ def validate_otp(otp_code, email=None, phone=None, purpose=None):
 			return
 
 		if not email and not phone:
-			settings = frappe.get_single("Ghost Settings")
-			if not settings.allow_anonymous_otp:
-				frappe.local.response["http_status_code"] = 400
-				frappe.local.response["message"] = _("Either email or phone must be provided")
-				return
-
+			frappe.local.response["http_status_code"] = 400
+			frappe.local.response["message"] = _("Either email or phone must be provided")
+			return
 
 		verify_otp(otp_code=otp_code, email=email, phone=phone, purpose=purpose)
 

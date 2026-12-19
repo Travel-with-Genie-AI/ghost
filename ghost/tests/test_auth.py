@@ -1,12 +1,15 @@
 import frappe
 import unittest
-from ghost.api.auth import login, refresh_bearer_token, generate_oauth_tokens
-from ghost.api.ghost import create_ghost_session
-from ghost.ghost.doctype.otp.otp import verify as ghost_verify_otp
-from ghost.api.otp import send_otp
+from ghost.api.auth import refresh_bearer_token, generate_oauth_tokens
+
 
 class TestGhostAuth(unittest.TestCase):
 	def setUp(self):
+		# Roles first: Ghost Settings links to them and refuses to save otherwise.
+		for role in ("Ghost", "Customer"):
+			if not frappe.db.exists("Role", role):
+				frappe.get_doc({"doctype": "Role", "role_name": role}).insert(ignore_permissions=True)
+
 		# 1. Setup Ghost Settings
 		settings = frappe.get_single("Ghost Settings")
 		settings.enable_ghost_feature = 1
@@ -20,82 +23,13 @@ class TestGhostAuth(unittest.TestCase):
 		settings.default_user_role = "Customer"
 		settings.save()
 		
-		# Ensure Ghost Role exists
-		if not frappe.db.exists("Role", "Ghost"):
-			frappe.get_doc({"doctype": "Role", "role_name": "Ghost"}).insert(ignore_permissions=True)
-		
-		# Ensure Customer Role exists (for default role test)
-		if not frappe.db.exists("Role", "Customer"):
-			frappe.get_doc({"doctype": "Role", "role_name": "Customer"}).insert(ignore_permissions=True)
-
 		# Clear OTPs for clean state
 		frappe.db.delete("OTP")
 		frappe.db.commit()
 
-	def test_direct_signup_and_login(self):
-		"""
-		Test Scenario: Guest User -> Send OTP -> Login (New User Created)
-		"""
-		email = "new_user_auth@example.com"
-		if frappe.db.exists("User", email):
-			frappe.delete_doc("User", email, force=True)
-
-		# 1. Send OTP (Simulate)
-		# We cheat and just look at the DB, assuming send_otp works (tested elsewhere)
-		send_otp(email=email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": email, "purpose": "Conversion"}, "otp_code")
-		
-		# 2. Login (This should CREATE the user)
-		# We simulate guest session
-		frappe.session.user = "Guest"
-		
-		response = login(otp=otp_code, email=email, first_name="New", last_name="Guy")
-		
-		# 3. Verify
-		self.assertEqual(response["status"], "success")
-		self.assertEqual(response["user"], email)
-		
-		# Check User Doc
-		user = frappe.get_doc("User", email)
-		self.assertEqual(user.first_name, "New")
-		self.assertEqual(user.last_name, "Guy")
-		self.assertIn("Customer", [r.role for r in user.roles], "Should have default role from settings")
-
-	def test_ghost_conversion_flow(self):
-		"""
-		Test Scenario: Ghost User -> Login -> Converted to Real User
-		"""
-		# 1. Create Ghost
-		ghost_data = create_ghost_session()
-		ghost_email = ghost_data["user"]
-		
-		# Simulate Ghost Session
-		frappe.session.user = ghost_email
-		
-		# 2. Target Real Email
-		real_email = "converted_auth@example.com"
-		if frappe.db.exists("User", real_email):
-			frappe.delete_doc("User", real_email, force=True, ignore_permissions=True)
-			
-		# 3. Login
-		# Note: We need a valid OTP for the REACT email
-		send_otp(email=real_email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": real_email}, "otp_code")
-
-		response = login(otp=otp_code, email=real_email)
-		
-		# 4. Verify
-		self.assertEqual(response["status"], "success")
-		self.assertEqual(response["user"], real_email)
-		
-		# Ghost should be gone
-		self.assertFalse(frappe.db.exists("User", ghost_email))
-		# Real should exist
-		self.assertTrue(frappe.db.exists("User", real_email))
-
 	def test_client_id_token_generation(self):
 		"""
-		Test Scenario: Login with client_id -> Returns Access Token
+		Test Scenario: tokens for a named OAuth client
 		"""
 		email = "token_user@example.com"
 		if not frappe.db.exists("User", email):
@@ -104,35 +38,23 @@ class TestGhostAuth(unittest.TestCase):
 			user.first_name = "Token"
 			user.save(ignore_permissions=True)
 
-		# 1. Generate OTP
-		send_otp(email=email, purpose="Conversion")
-		otp_code = frappe.db.get_value("OTP", {"email": email}, "otp_code")
-		
-		# 2. Create Real Client ID
-		client_id = "test_client_id"
-		if not frappe.db.exists("OAuth Client", client_id):
+		# An OAuth Client is named by a hash, not by the client_id typed into it.
+		client_id = frappe.db.get_value("OAuth Client", {"app_name": "Test App"}, "name")
+		if not client_id:
 			c = frappe.new_doc("OAuth Client")
-			c.client_id = client_id
 			c.app_name = "Test App"
 			c.skat = "1" # Skip Authorization
 			c.default_redirect_uri = "http://localhost"
 			c.redirect_uris = "http://localhost"
 			c.save(ignore_permissions=True)
-		
-		# 3. Login
-		frappe.session.user = "Guest"
-		response = login(otp=otp_code, email=email, client_id=client_id)
-		
-		# 4. Verify Token
+			client_id = c.name
+
+		response = generate_oauth_tokens(email, client_id)
+
 		self.assertIn("access_token", response)
 		self.assertIn("refresh_token", response)
-		
-		# Verify Token Doc exists
-		# Fetch by unique access_token
 		token_doc = frappe.db.get_value("OAuth Bearer Token", {"access_token": response["access_token"]}, ["name", "client"], as_dict=True)
 		self.assertIsNotNone(token_doc, "Token document not found in DB")
-		# We don't strictly enforce client check here as naming series might differ, but token creation is success.
-		# self.assertEqual(token_doc.client, client_id)
 
 	def test_refresh_bearer_token_returns_user(self):
 		"""

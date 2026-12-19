@@ -46,6 +46,9 @@ class TestCreateGhostSessionIgnoresEmail(unittest.TestCase):
 				"roles": [{"role": "System Manager"}],
 			}).insert(ignore_permissions=True)
 
+	def tearDown(self):
+		frappe.set_user("Administrator")
+
 	def _roles(self, user):
 		return sorted(frappe.get_all("Has Role", filters={"parent": user, "parenttype": "User"}, pluck="role"))
 
@@ -203,7 +206,7 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		print(f"\n[Success] Created Ghost User: {email}")
 
 	def tearDown(self):
-		pass
+		frappe.set_user("Administrator")
 
 	def test_cleanup_logic(self):
 		from frappe.utils import add_days, now_datetime
@@ -288,7 +291,9 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		if frappe.db.exists("User", real_email):
 			frappe.delete_doc("User", real_email, force=True)
 
+		frappe.set_user(ghost_email)
 		result = convert_to_real_user(ghost_email, real_email, "Real", "Human")
+		frappe.set_user("Administrator")
 		
 		# 4. Verify
 		self.assertFalse(frappe.db.exists("User", ghost_email), "Ghost email should be renamed")
@@ -328,14 +333,20 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 			u.last_name = "Durable"
 			u.save(ignore_permissions=True)
 		
-		# 3. Create app-owned ghost-linked data (OTP.user)
-		otp_result = generate_otp(email="manual_migration_source@example.com", purpose="Login", user=ghost_email, send=False)
+		# 3. Create app-owned ghost-linked data (OTP.user). The row records the session user
+		# that asked for the code, so the ghost asks.
+		frappe.db.delete("OTP", {"email": "manual_migration_source@example.com"})
+		frappe.set_user(ghost_email)
+		otp_result = generate_otp(email="manual_migration_source@example.com", purpose="Login", send=False)
+		frappe.set_user("Administrator")
 		otp_name = otp_result.get("name")
 		self.assertTrue(otp_name)
 		self.assertEqual(frappe.db.get_value("OTP", otp_name, "user"), ghost_email)
 		
 		# 4. Convert (manual migration path)
+		frappe.set_user(ghost_email)
 		result = convert_to_real_user(ghost_email, real_email, first_name="ShouldNot", last_name="Override")
+		frappe.set_user("Administrator")
 		
 		# 5. Verify
 		self.assertFalse(result.get("merged"), "No framework merge should be reported")
@@ -378,27 +389,34 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 			frappe.delete_doc("User", real_email, force=True)
 
 		# 3. Attempt Convert WITHOUT OTP -> Should Fail
+		frappe.set_user(ghost_email)
 		try:
 			convert_to_real_user(ghost_email, real_email)
 			self.fail("Should have raised exception for missing OTP")
 		except Exception as e:
 			self.assertIn("OTP Code is required", str(e))
+		frappe.set_user("Administrator")
 
 
 		# 4. Generate OTP
 		frappe.local.response = frappe._dict()
-		send_otp(email=real_email, purpose="Conversion")
+		with mock.patch(
+			"ghost.ghost.doctype.otp.otp.send_otp", return_value={"status": "sent", "method": "email"}
+		) as sender:
+			send_otp(email=real_email, purpose="Conversion")
 		resp = frappe.local.response
 		self.assertEqual(resp.get("http_status_code"), 200, f"Send OTP Failed: {resp}")
 
 		
 		otp_name = frappe.db.get_value("OTP", {"email": real_email, "purpose": "Conversion", "status": "Valid"}, "name")
 		self.assertTrue(otp_name, "OTP should be generated")
-		otp_code = frappe.db.get_value("OTP", otp_name, "otp_code")
+		otp_code = sender.call_args.kwargs["otp_code"]
 
 		
 		# 5. Attempt Convert WITH OTP -> Should Success
+		frappe.set_user(ghost_email)
 		convert_to_real_user(ghost_email, real_email, otp_code=otp_code)
+		frappe.set_user("Administrator")
 		
 		self.assertTrue(frappe.db.exists("User", real_email), "Real user should serve")
 		print(f"\n[Success] Verified Strict OTP flow for {real_email}")
@@ -415,8 +433,10 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		if frappe.db.exists("User", real_email):
 			frappe.delete_doc("User", real_email, force=True)
 
+		frappe.set_user(ghost_email)
 		with self.assertRaises(Exception) as ctx:
 			convert_to_real_user(ghost_email, real_email, otp_code="000000")
+		frappe.set_user("Administrator")
 		self.assertIn("Invalid OTP", str(ctx.exception))
 
 	def test_conversion_revokes_ghost_tokens_and_mints_new_tokens(self):
@@ -433,7 +453,9 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		if frappe.db.exists("User", real_email):
 			frappe.delete_doc("User", real_email, force=True)
 
+		frappe.set_user(ghost_email)
 		result = convert_to_real_user(ghost_email, real_email)
+		frappe.set_user("Administrator")
 		self.assertTrue(result.get("access_token"))
 		self.assertTrue(result.get("refresh_token"))
 
@@ -476,7 +498,9 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 		if frappe.db.exists("User", real_email):
 			frappe.delete_doc("User", real_email, force=1)
 
+		frappe.set_user(ghost_email)
 		convert_to_real_user(ghost_email, real_email)
+		frappe.set_user("Administrator")
 
 		# 4. Verify Roles
 		real_user = frappe.get_doc("User", real_email)
@@ -506,8 +530,9 @@ class TestFrappeIdentityAPI(unittest.TestCase):
 			frappe.delete_doc("User", target_real_email, force=True)
 
 		# 4. Authenticate as real_ghost_email but supply stale_ghost_email
-		frappe.session.user = real_ghost_email
+		frappe.set_user(real_ghost_email)
 		result = convert_to_real_user(stale_ghost_email, target_real_email)
+		frappe.set_user("Administrator")
 
 		# 5. Verify session ghost was converted, stale ghost remains untouched
 		self.assertFalse(frappe.db.exists("User", real_ghost_email), "Session ghost should be converted")

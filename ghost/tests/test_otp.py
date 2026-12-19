@@ -1,7 +1,18 @@
 import frappe
 import unittest
+from unittest import mock
 from ghost.ghost.doctype.otp.otp import generate, verify
 from ghost.api.otp import send_otp, validate_otp
+
+
+def _send_code(**kwargs):
+	"""Call the send_otp endpoint and return the code it sent. The OTP row keeps only a hash of
+	the code, so the test takes it from the sender instead."""
+	with mock.patch(
+		"ghost.ghost.doctype.otp.otp.send_otp", return_value={"status": "sent", "method": "email"}
+	) as sender:
+		send_otp(**kwargs)
+	return sender.call_args.kwargs["otp_code"] if sender.called else None
 
 class TestFrappeIdentityOTP(unittest.TestCase):
 	def setUp(self):
@@ -23,7 +34,7 @@ class TestFrappeIdentityOTP(unittest.TestCase):
 
 		# 1. Send OTP
 		frappe.local.response = frappe._dict()
-		send_otp(email=email, purpose="Sign Up")
+		code = _send_code(email=email, purpose="Sign Up")
 		response = frappe.local.response
 		if response.get("http_status_code") != 200:
 			print(f"\n[DEBUG] Send OTP Failed: {response.get('message')} - {response.get('error')}")
@@ -35,8 +46,7 @@ class TestFrappeIdentityOTP(unittest.TestCase):
 		otp_name = frappe.db.get_value("OTP", {"email": email, "status": "Valid"}, "name")
 		self.assertTrue(otp_name, "OTP Document should be created")
 
-		otp_doc = frappe.get_doc("OTP", otp_name)
-		code = otp_doc.otp_code
+		self.assertTrue(code, "The code should have been handed to the sender")
 		
 		# 2. Verify Valid OTP
 		# Note: validate_otp calls verify_otp which might raise exceptions or return None.
@@ -67,6 +77,10 @@ class TestSandboxOTP(unittest.TestCase):
 
 	SANDBOX_OTP = "000141"
 
+	def setUp(self):
+		# The sandbox code counts only on a site whose config allows it.
+		frappe.conf["ghost_otp_sandbox"] = 1
+
 	def _enable_sandbox(self):
 		# Use direct DB writes so this works even before bench migrate has
 		# added the new columns to the test database schema.
@@ -95,6 +109,7 @@ class TestSandboxOTP(unittest.TestCase):
 	def tearDown(self):
 		# Always restore sandbox=off so other test classes are not affected.
 		self._disable_sandbox()
+		frappe.conf.pop("ghost_otp_sandbox", None)
 
 	# ── Tests ────────────────────────────────────────────────────────────────
 
