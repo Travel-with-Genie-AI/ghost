@@ -12,7 +12,7 @@ these; the existing login/conversion/OTP flows are unaffected.
 
 1. Local dev server running: `bench start` (default `http://localhost:8000`).
 2. A valid OAuth access token for the user you want to test as — get one
-   via `bruno/Direct Auth/Login.bru` (or `ghost.api.auth.login`), which
+   by signing in with `bruno/Convert (Secure).bru` (`convert_to_real_user`), which
    returns `access_token` in its response.
 
 ```bash
@@ -66,7 +66,7 @@ Run Step 1 first (as the same user) to see a non-null `mobile_no` here.
   two different users (two different access tokens) and confirming each
   only ever sees/affects their own record.
 - `update_mobile_number`'s uniqueness check mirrors the same lookup
-  `ghost.api.auth.login` already relies on for phone-based login — a
+  phone-based sign-in relies on — a
   duplicate number would otherwise make phone login ambiguous between
   two accounts.
 - Ghost users (`frappe.session.user` starting with `ghost_`) are allowed

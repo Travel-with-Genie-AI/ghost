@@ -47,6 +47,30 @@ def is_ghost_user(name):
 	return name.startswith("ghost_") and name.endswith("@" + ghost_domain())
 
 
+class SignInRefused(frappe.ValidationError):
+	"""The address belongs to an account a guest's code never opens. A plain 400 that says no more."""
+
+	http_status_code = 400
+
+
+def is_staff_account(email):
+	"""True when `email` names Administrator or an enabled System Manager account, by the account's
+	name or by its email field (an account's email can differ from its name)."""
+	email = str(email or "").strip()
+	if not email:
+		return False
+	names = set(frappe.get_all("User", filters={"name": email}, pluck="name"))
+	names.update(frappe.get_all("User", filters={"email": email}, pluck="name"))
+	for name in names:
+		if name == "Administrator":
+			return True
+		if frappe.db.get_value("User", name, "enabled") and frappe.db.exists(
+			"Has Role", {"parent": name, "parenttype": "User", "role": "System Manager"}
+		):
+			return True
+	return False
+
+
 @frappe.whitelist(allow_guest=True)
 @frappe.rate_limiter.rate_limit(limit=100, seconds=3600)
 def create_ghost_session(email=None):
@@ -182,6 +206,9 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 		if not otp_code:
 			frappe.throw(_("OTP Code is required for conversion."))
 		verify_otp(otp_code, email=real_email, purpose="Conversion")
+	# After the code check, so the refusal tells only the owner of the address that it is staff.
+	if is_staff_account(real_email):
+		frappe.throw(_("This email address can't be used to sign in here."), SignInRefused)
 	logger.info(
 		f"Ghost conversion OTP verification duration_ms={(time.monotonic() - otp_start) * 1000:.2f} "
 		f"ghost={ghost_email} real={real_email}"

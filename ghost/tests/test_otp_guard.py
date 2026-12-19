@@ -174,38 +174,21 @@ class TestEndpoints(unittest.TestCase):
 		self.assertNotIn(api.validate_otp, frappe.whitelisted)
 		self.assertNotIn(api.validate_otp, frappe.guest_methods)
 
-	def test_login_refuses_a_mobile_number(self):
-		from ghost.api.auth import login
+	def test_auth_login_is_no_longer_an_endpoint(self):
+		from ghost.api import auth
 
-		with self.assertRaises(frappe.ValidationError):
-			login(otp="123456", mobile_no="+919876543210")
+		self.assertFalse(hasattr(auth, "login"))
+		exposed = {f"{f.__module__}.{f.__qualname__}" for f in frappe.whitelisted}
+		self.assertNotIn("ghost.api.auth.login", exposed)
 
-	def test_login_never_signs_in_to_a_disabled_account(self):
-		from ghost.api.auth import login
-
-		email = "guard_login_disabled@example.com"
-		if not frappe.db.exists("User", email):
-			frappe.get_doc(
-				{"doctype": "User", "email": email, "first_name": "T", "send_welcome_email": 0}
-			).insert(ignore_permissions=True)
-		frappe.db.set_value("User", email, "enabled", 0)
-		frappe.db.delete("OTP", {"email": email})
-		code = generate(email=email, purpose="Conversion", send=False)["otp_code"]
-		frappe.set_user("Guest")
-		with self.assertRaises(frappe.ValidationError):
-			login(otp=code, email=email)
-
-	def test_send_otp_and_login_are_rate_limited_per_ip(self):
+	def test_send_otp_is_rate_limited_per_ip(self):
 		import inspect
 
-		from ghost.api import auth, otp
+		from ghost.api import otp
 
 		send_source = inspect.getsource(otp.send_otp)
-		login_source = inspect.getsource(auth.login)
 		self.assertIn("rate_limit", send_source)
-		self.assertIn("rate_limit", login_source)
 		self.assertIn("limit=20, seconds=60 * 60", send_source)
-		self.assertIn("limit=30, seconds=60 * 60", login_source)
 
 
 class TestCleanUp(unittest.TestCase):
