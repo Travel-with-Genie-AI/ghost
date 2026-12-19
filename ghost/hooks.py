@@ -11,7 +11,10 @@ after_install = "ghost.install.after_install"
 
 # Migrations
 # ------------
-after_migrate = "ghost.patches.v1_0.set_ghost_settings_defaults.execute"
+after_migrate = [
+	"ghost.patches.v1_0.set_ghost_settings_defaults.execute",
+	"ghost.setup.ensure_user_fields",
+]
 
 
 # Apps
