@@ -145,9 +145,7 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 	- manual_migration: app-level migration when target user already exists
 	"""
 	from ghost.ghost.doctype.otp.otp import verify as verify_otp
-	from ghost.api.auth import generate_oauth_tokens
 
-	total_start = time.monotonic()
 	logger = frappe.logger("ghost_conversion")
 	settings = frappe.get_single("Ghost Settings")
 
@@ -187,10 +185,23 @@ def convert_to_real_user(ghost_email, real_email, first_name=None, last_name=Non
 		f"ghost={ghost_email} real={real_email}"
 	)
 
+	if frappe.db.exists("User", real_email) and not frappe.db.get_value("User", real_email, "enabled"):
+		frappe.throw(_("This account is disabled. Please contact support."), frappe.ValidationError)
+	return complete_conversion(ghost_email, real_email, first_name=first_name, last_name=last_name)
+
+
+def complete_conversion(ghost_email, real_email, first_name=None, last_name=None):
+	"""Turn the ghost into `real_email`: rename it when no such account exists, else move its
+	data into that account. The caller has already proven that the guest owns `real_email` and
+	that an existing account is enabled. Used by email and phone sign-in."""
+	from ghost.api.auth import generate_oauth_tokens
+
+	total_start = time.monotonic()
+	logger = frappe.logger("ghost_conversion")
+	settings = frappe.get_single("Ghost Settings")
+
 	existence_start = time.monotonic()
 	target_exists = frappe.db.exists("User", real_email)
-	if target_exists and not frappe.db.get_value("User", real_email, "enabled"):
-		frappe.throw(_("This account is disabled. Please contact support."), frappe.ValidationError)
 	logger.info(
 		f"Ghost conversion target existence check duration_ms={(time.monotonic() - existence_start) * 1000:.2f} "
 		f"ghost={ghost_email} real={real_email} target_exists={bool(target_exists)}"
